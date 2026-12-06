@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+# model inputs and outputs are never committed
+*.tif
+*.tiff
+*.npz
+*.h5
+*.parquet
+outputs/
+inputs/
+
+# local helper (lists private paths for its privacy check); kept out of the repository
+tools/
