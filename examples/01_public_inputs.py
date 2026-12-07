@@ -2,7 +2,7 @@
 
 Set the area (a point and a square size, or a boundary file) and the dates, then run with no arguments.
 Writes to OUT: DSM.tif, DEM.tif, Trees.tif, LandCover.tif, Inside.tif and manifest.json (no account
-needed), met.csv (ERA5-Land; needs an Earth Engine project) and station.csv (nearest station with hourly
+needed with the default sources), met.csv (ERA5-Land; needs an Earth Engine project) and station.csv (nearest station with hourly
 air temperature, NOAA ISD). Example 2 runs the model on them.
 """
 
@@ -17,12 +17,15 @@ BOUNDARY = None                     # or a polygon file (.shp, .gpkg, .geojson);
 MARGIN = 150.0                      # m of surroundings (shadows from outside the area)
 RESOLUTION = 1.0                    # m
 START, END = "2020-08-16", "2020-08-18"     # forcing dates, spin-up days included
-EE_PROJECT = None                   # your Google Earth Engine project id, for the ERA5-Land forcing
+EE_PROJECT = None                   # your Google Earth Engine project id: ERA5-Land, and GBA / GEM-15 if chosen
+BUILDINGS = "overture"              # "overture", "gba" (GlobalBuildingAtlas) or "overture+gba" (GBA fills missing heights)
+TERRAIN = "auto"                    # "auto" (USGS 3DEP in the US, else Copernicus GLO-30) or "gem15" (Google GEM-15 15 m DTM)
 OUT = Path(__file__).parent / "outputs" / "phoenix_inputs"
 # ----------------------------------------------------------------------------
 
 site = public_data.area(point=POINT if BOUNDARY is None else None, size=SIZE, boundary=BOUNDARY, margin=MARGIN)
-public_data.static_rasters(site, OUT, RESOLUTION)
+public_data.static_rasters(site, OUT, RESOLUTION, buildings=BUILDINGS, terrain_source=TERRAIN,
+                           ee_project=EE_PROJECT)
 public_data.city_station(site, START, END, OUT / "station.csv")
 if EE_PROJECT:
     public_data.era5_land(site, START, END, OUT / "met.csv", ee_project=EE_PROJECT)

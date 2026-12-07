@@ -14,9 +14,10 @@ hourly met series) and computes, at 1 m and for whole cities:
   SET* and WBGT;
 - **optional**: a diagnostic (mass-consistent) wind field around buildings and trees, sunshine hours and
   PV yield of roofs and facades, per-building materials and albedo;
-- **inputs for any place from public data** (`raymrt.public_data`): buildings and roads (Overture Maps),
-  terrain (USGS 3DEP / Copernicus), land cover (ESA WorldCover), tree height (Meta 1 m), forcing
-  (ERA5-Land) and a city station's air temperature (NOAA ISD).
+- **inputs for any place from public data** (`raymrt.public_data`): buildings and roads (Overture Maps,
+  optionally GlobalBuildingAtlas heights), terrain (USGS 3DEP / Copernicus, optionally Google GEM-15),
+  land cover (ESA WorldCover), tree height (Meta 1 m), forcing (ERA5-Land) and a city station's air
+  temperature (NOAA ISD).
 
 It runs on CPUs and CUDA GPUs (PyTorch). Large areas are split into tiles with a halo and joined again.
 

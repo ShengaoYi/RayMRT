@@ -14,6 +14,11 @@
    covering the area's box: DSM.tif (ground + buildings), DEM.tif, Trees.tif (canopy height above ground,
    0 without trees), LandCover.tif (RayMRT codes, model.LAND_COVER: 1 asphalt, 2 concrete, 3 bare soil,
    5 grass; 0 = model default: buildings, water, snow), Inside.tif (1 inside the boundary, 0 in the margin).
+   Options read from Google Earth Engine (need an Earth Engine project): buildings="gba" or "overture+gba",
+   GlobalBuildingAtlas polygons with heights for every building (Zhu et al. 2025, ESSD; 2.7 billion
+   buildings; heights from 3 m maps, RMSE 1.5-8.9 m by continent; non-commercial licence), alone or to fill
+   the Overture buildings that have no height; terrain_source="gem15", Google's GEM-15 v1.1 bare-earth DTM
+   (15 m, from sub-metre stereo imagery; 60 S to 84 N without China, Russia, Mongolia; experimental).
 2. Met forcing (``era5_land``): ERA5-Land hourly (0.1 deg) from Google Earth Engine, mean over the area
    (land cells only), as a RayMRT met CSV (met.read_met): time (UTC, end of each hour), ta, rh, wind (10 m),
    wind_direction, kdown, ldown (hourly means of the hour ending at `time`), pressure. Instantaneous fields
@@ -23,7 +28,8 @@
    from outside the city (ERA5) misses the urban heat island (design_CN.md, "背景气温").
 
 Licences differ by source (Overture buildings ODbL / CDLA by layer, ESA WorldCover CC BY 4.0, Copernicus
-DEM free with attribution, USGS 3DEP public domain, Meta canopy height CC BY 4.0, ERA5-Land Copernicus licence, NOAA ISD public domain):
+DEM free with attribution, USGS 3DEP public domain, Meta canopy height CC BY 4.0, ERA5-Land Copernicus licence, NOAA ISD public domain,
+GlobalBuildingAtlas CC BY-NC 4.0 (non-commercial use only), GEM-15 CC BY 4.0 "This dataset is produced by Google"):
 the manifest records what was used. Nothing here needs PyTorch.
 """
 
@@ -127,6 +133,96 @@ ROAD_WIDTH = {"motorway": (20.0, 1), "trunk": (16.0, 1), "primary": (14.0, 1), "
               "tertiary": (10.0, 1), "residential": (8.0, 1), "unclassified": (8.0, 1), "living_street": (6.0, 1),
               "service": (5.0, 1), "footway": (2.0, 2), "sidewalk": (2.0, 2), "pedestrian": (4.0, 2),
               "cycleway": (2.0, 2), "steps": (2.0, 2)}
+# Google Earth Engine sources (need an Earth Engine project, as era5_land)
+GBA = "projects/sat-io/open-datasets/GLOBAL_BUILDING_ATLAS"          # GlobalBuildingAtlas polygons, 5 x 5 deg tables
+GEM15 = "projects/climate-and-sustainability/assets/gem-15_v1_1"     # Google GEM-15 v1.1, 15 m DSM and DTM
+BUILDING_SOURCES = ("overture", "gba", "overture+gba")
+
+
+def _ee(ee_project):
+    import ee
+    if not ee_project:
+        raise ValueError("this source is read from Google Earth Engine: give ee_project")
+    ee.Initialize(project=ee_project)
+    return ee
+
+
+def gba_tiles(west, south, east, north):
+    """Names of the GlobalBuildingAtlas 5 x 5 degree tables covering the box (lon west, lat north, lon east,
+    lat south of each tile, e.g. w115_n35_w110_n30)."""
+    ew = lambda v: f"{'e' if v >= 0 else 'w'}{abs(v):03d}"
+    ns = lambda v: f"{'n' if v >= 0 else 's'}{abs(v):02d}"
+    names = []
+    for s in range(int(math.floor(south / 5) * 5), int(math.floor(north / 5) * 5) + 1, 5):
+        for w in range(int(math.floor(west / 5) * 5), int(math.floor(east / 5) * 5) + 1, 5):
+            names.append(f"{ew(w)}_{ns(s + 5)}_{ew(w + 5)}_{ns(s)}")
+    return names
+
+
+def gba_buildings(site, res=1.0, ee_project=None, cache=None, log=print):
+    """GlobalBuildingAtlas building polygons with heights (m; Zhu et al. 2025, from PlanetScope, 3 m height
+    maps) in the raster box of ``site``, read from Google Earth Engine (WGS84 GeoDataFrame; column height,
+    NaN where GBA has none)."""
+    import geopandas as gpd
+    rectangle = site.rectangle_wgs84(res)
+    west, south, east, north = rectangle[0][0], rectangle[0][1], rectangle[2][0], rectangle[2][1]
+    path = None if cache is None else Path(cache) / f"gba_{'_'.join(f'{v:.5f}' for v in (west, south, east, north))}.parquet"
+    if path is not None and path.exists():
+        return gpd.read_parquet(path)
+    ee = _ee(ee_project)
+    box = ee.Geometry.Rectangle([west, south, east, north])
+    parts = []
+    for name in gba_tiles(west, south, east, north):
+        try:
+            part = ee.data.computeFeatures({"expression": ee.FeatureCollection(f"{GBA}/{name}").filterBounds(box),
+                                            "fileFormat": "GEOPANDAS_GEODATAFRAME"})
+        except ee.EEException:                                   # no table there (ocean, no buildings)
+            continue
+        if len(part):
+            parts.append(part)
+    if parts:
+        frame = gpd.GeoDataFrame(pd.concat(parts, ignore_index=True), geometry="geometry", crs="EPSG:4326")
+        frame = frame[[c for c in ("id", "height", "source", "geometry") if c in frame.columns]]
+        frame["height"] = pd.to_numeric(frame.get("height"), errors="coerce")
+        frame.loc[~(frame.height > 0), "height"] = np.nan                  # -999 = no height
+    else:
+        frame = gpd.GeoDataFrame({"height": [], "geometry": []}, geometry="geometry", crs="EPSG:4326")
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frame.to_parquet(path)
+    log(f"GlobalBuildingAtlas: {len(frame)} buildings")
+    return frame
+
+
+def gem15(site, grid, ee_project, band="dtm", block=1000):
+    """A band of Google's GEM-15 v1.1 (15 m; dtm = bare earth, dsm = surface; m above the EGM2008 geoid) on
+    ``grid``, read from Google Earth Engine at 15 m in the grid's CRS, then interpolated (bilinear). NaN
+    where GEM-15 has no data (water, snow, low-texture surfaces; no coverage in China, Russia, Mongolia)."""
+    from rasterio.enums import Resampling
+    from rasterio.transform import from_origin
+    from rasterio.warp import reproject
+    ee = _ee(ee_project)
+    # nearest 15 m cell on our 15 m grid; no resample() on the mosaic: its default projection is 1 degree,
+    # and bilinear there mixes cells kilometres apart (+170 m in Phoenix). Interpolation is done below.
+    image = ee.ImageCollection(GEM15).select(band).mosaic().unmask(-9999)
+    step, pad = 15.0, 45.0
+    left, bottom, right, top = grid["bounds"]
+    left, top = math.floor((left - pad) / step) * step, math.ceil((top + pad) / step) * step
+    width, height = int(math.ceil((right + pad - left) / step)), int(math.ceil((top - bottom + pad) / step))
+    coarse = np.full((height, width), np.nan, dtype="float32")
+    for r in range(0, height, block):
+        for c in range(0, width, block):
+            h, w = min(block, height - r), min(block, width - c)
+            values = ee.data.computePixels({"expression": image, "fileFormat": "NUMPY_NDARRAY", "grid": {
+                "dimensions": {"width": w, "height": h}, "crsCode": grid["crs"],
+                "affineTransform": {"scaleX": step, "shearX": 0, "translateX": left + c * step,
+                                    "shearY": 0, "scaleY": -step, "translateY": top - r * step}}})
+            values = np.asarray(values[band] if values.dtype.names else values, dtype="float32")
+            coarse[r:r + h, c:c + w] = np.where(values <= -9990, np.nan, values)
+    out = np.full((grid["height"], grid["width"]), np.nan, dtype="float32")
+    reproject(coarse, out, src_transform=from_origin(left, top, step, step), src_crs=grid["crs"], src_nodata=np.nan,
+              dst_transform=grid["transform"], dst_crs=grid["crs"], dst_nodata=np.nan, resampling=Resampling.bilinear)
+    return out
 
 
 def overture(kind, site, res=1.0, cache=None, log=print):
@@ -192,11 +288,25 @@ def _degree_tiles(site, res, step):
     return [(lat, lon) for lat in lats for lon in lons]
 
 
-def terrain(site, grid, res=1.0, source="auto"):
-    """Ground height (m) on ``grid``: USGS 3DEP 1/3 arc-second (about 10 m, bare earth) in the United States,
-    else Copernicus GLO-30 (30 m; a surface model, so dense buildings and forests raise it a little)."""
+def terrain(site, grid, res=1.0, source="auto", ee_project=None, log=print):
+    """Ground height (m) on ``grid``. ``source``: "auto" = USGS 3DEP 1/3 arc-second (about 10 m, bare earth)
+    in the United States, else Copernicus GLO-30 (30 m; a surface model, so dense buildings and forests raise
+    it a little); "usgs", "copernicus", or "gem15" = Google GEM-15 bare-earth DTM (15 m, Earth Engine; where
+    it has no data the gaps are filled from "auto", and outside its coverage "auto" is used)."""
     from rasterio.enums import Resampling
     lat, lon = site.centre
+    if source == "gem15":
+        dem = gem15(site, grid, ee_project, "dtm")
+        if np.isfinite(dem).mean() > 0.5:
+            if np.isnan(dem).any():
+                other, other_source = terrain(site, grid, res, "auto")
+                offset = np.nanmedian(dem - other)                     # datum difference where both exist
+                gaps = float(np.isnan(dem).mean())
+                dem = np.where(np.isnan(dem), other + (offset if np.isfinite(offset) else 0.0), dem)
+                return dem, f"Google GEM-15 v1.1 DTM ({gaps:.1%} of cells from {other_source})"
+            return dem, "Google GEM-15 v1.1 DTM"
+        log("GEM-15 has no data for most of the area: terrain from the default source")
+        source = "auto"
     if source == "auto":
         source = "usgs" if (-170 <= lon <= -65 and 17 <= lat <= 72) else "copernicus"
     if source == "usgs":
@@ -234,9 +344,38 @@ def meta_canopy(site, grid, res=1.0, cache=None):
     return _read_remote([META_CHM.format(quadkey=k) for k in keys], grid, Resampling.bilinear, nodata=255)
 
 
-def static_rasters(site, out_dir, res=1.0, building_height_default=None, min_tree_height=2.0, log=print):
-    """DSM, DEM, Trees, LandCover and Inside GeoTIFFs of ``site`` in ``out_dir`` from public data, no
-    account needed (module docstring). Downloads are kept in out_dir/_downloads. Returns the paths."""
+def overlap_heights(targets, sources, min_share=0.3):
+    """Height of the ``sources`` polygon that covers the largest part of each ``targets`` polygon (same
+    projected CRS), NaN where none covers at least ``min_share`` of it. Indexed like ``targets``."""
+    import geopandas as gpd
+    out = pd.Series(np.nan, index=targets.index)
+    if not len(targets) or not len(sources):
+        return out
+    left = gpd.GeoDataFrame({"target": targets.index}, geometry=targets.geometry.values, crs=targets.crs)
+    right = gpd.GeoDataFrame({"height": sources["height"].to_numpy()}, geometry=sources.geometry.values, crs=sources.crs)
+    pieces = gpd.overlay(left, right, how="intersection", keep_geom_type=True)
+    if not len(pieces):
+        return out
+    pieces["share"] = pieces.area.to_numpy() / targets.area.reindex(pieces.target).to_numpy()
+    best = pieces.sort_values("share").groupby("target").last()
+    best = best[best.share >= min_share]
+    out[best.index] = best.height
+    return out
+
+
+def static_rasters(site, out_dir, res=1.0, building_height_default=None, min_tree_height=2.0,
+                   buildings="overture", terrain_source="auto", ee_project=None, log=print):
+    """DSM, DEM, Trees, LandCover and Inside GeoTIFFs of ``site`` in ``out_dir`` from public data (module
+    docstring). Downloads are kept in out_dir/_downloads. Returns the paths.
+
+    ``buildings``: "overture" (footprints and heights from Overture Maps), "gba" (footprints and heights from
+    GlobalBuildingAtlas) or "overture+gba" (Overture footprints; a building without an Overture height or
+    floor count takes the height of the GBA building it overlaps most). ``terrain_source``: see ``terrain``.
+    GBA and GEM-15 are read from Google Earth Engine (``ee_project``); the defaults need no account."""
+    if buildings not in BUILDING_SOURCES:
+        raise ValueError(f"buildings must be one of {BUILDING_SOURCES}")
+    if (buildings != "overture" or terrain_source == "gem15") and not ee_project:
+        raise ValueError("GlobalBuildingAtlas and GEM-15 are read from Google Earth Engine: give ee_project")
     import rasterio
     from rasterio.features import rasterize
     from rasterio.transform import from_origin
@@ -252,7 +391,7 @@ def static_rasters(site, out_dir, res=1.0, building_height_default=None, min_tre
     burn = lambda shapes, dtype="float32", fill=0: rasterize(shapes, out_shape=(height, width), transform=grid["transform"],
                                                              fill=fill, dtype=dtype, all_touched=False)
 
-    dem, dem_source = terrain(site, grid, res)
+    dem, dem_source = terrain(site, grid, res, terrain_source, ee_project, log)
     if not np.isfinite(dem).any():
         raise RuntimeError("no terrain data for the area")
     if np.isnan(dem).any():
@@ -260,17 +399,30 @@ def static_rasters(site, out_dir, res=1.0, building_height_default=None, min_tre
         dem = dem[tuple(distance_transform_edt(np.isnan(dem), return_distances=False, return_indices=True))]
     log(f"terrain {dem_source}: {np.nanmin(dem):.1f} to {np.nanmax(dem):.1f} m")
 
-    buildings = overture("building", site, res, cache, log).to_crs(grid["crs"])
-    heights = pd.to_numeric(buildings.get("height"), errors="coerce") if len(buildings) else pd.Series(dtype=float)
-    floors = pd.to_numeric(buildings.get("num_floors"), errors="coerce") if len(buildings) else pd.Series(dtype=float)
-    known = heights.where(heights > 0, 3.0 * floors.where(floors > 0))
+    building_set = buildings
+    if buildings == "gba":
+        buildings = gba_buildings(site, res, ee_project, cache, log).to_crs(grid["crs"]).reset_index(drop=True)
+        known = buildings["height"] if len(buildings) else pd.Series(dtype=float)
+        height_from = pd.Series(np.where(known.notna(), "gba", "fill"), index=known.index)
+    else:
+        buildings = overture("building", site, res, cache, log).to_crs(grid["crs"]).reset_index(drop=True)
+        heights = pd.to_numeric(buildings.get("height"), errors="coerce") if len(buildings) else pd.Series(dtype=float)
+        floors = pd.to_numeric(buildings.get("num_floors"), errors="coerce") if len(buildings) else pd.Series(dtype=float)
+        known = heights.where(heights > 0, 3.0 * floors.where(floors > 0))
+        height_from = pd.Series(np.where(heights > 0, "overture height", np.where(known.notna(), "overture floors", "fill")),
+                                index=known.index)
+        if building_set == "overture+gba" and known.isna().any():
+            gba = gba_buildings(site, res, ee_project, cache, log).to_crs(grid["crs"])
+            matched = overlap_heights(buildings[known.isna()], gba[gba.height.notna()])
+            known = known.fillna(matched)
+            height_from[matched.dropna().index] = "gba"
     fill = building_height_default or (float(known.median()) if known.notna().any() else 6.0)
     building_heights = known.fillna(fill).clip(lower=2.0)
     order = np.argsort(building_heights.to_numpy())                # taller buildings drawn last
     building = burn([(buildings.geometry.iloc[i], float(building_heights.iloc[i])) for i in order
                      if buildings.geometry.iloc[i] is not None and not buildings.geometry.iloc[i].is_empty])
-    log(f"buildings: {len(buildings)}, {known.notna().mean() if len(known) else 0:.0%} with a height "
-        f"(others {fill:.1f} m)")
+    height_sources = {k: int(v) for k, v in height_from.value_counts().items()}
+    log(f"buildings ({building_set}): {len(buildings)}; heights from {height_sources} (fill {fill:.1f} m)")
 
     canopy = np.nan_to_num(meta_canopy(site, grid, res, cache), nan=0.0)
     canopy = np.where((canopy >= min_tree_height) & (building == 0), canopy, 0.0)
@@ -302,11 +454,16 @@ def static_rasters(site, out_dir, res=1.0, building_height_default=None, min_tre
         paths[name] = str(path)
     manifest = {"created_utc": datetime.now(timezone.utc).isoformat(), "crs": grid["crs"],
                 "bounds": [left, bottom, right, top], "resolution_m": res, "margin_m": site.margin,
-                "sources": {"terrain": dem_source, "buildings": "Overture Maps (building)",
+                "sources": {"terrain": dem_source,
+                            "buildings": {"overture": "Overture Maps (building)",
+                                          "gba": "GlobalBuildingAtlas (Zhu et al. 2025; CC BY-NC 4.0)",
+                                          "overture+gba": "Overture Maps footprints, missing heights from "
+                                                          "GlobalBuildingAtlas (CC BY-NC 4.0)"}[building_set],
                             "roads": "Overture Maps (transportation segment)",
                             "land_cover": "ESA WorldCover 10 m 2021 v200",
                             "canopy_height": "Meta / WRI global canopy height 1 m (Tolan et al. 2024)"},
                 "buildings": int(len(buildings)), "building_height_known_share": float(known.notna().mean()) if len(known) else 0.0,
+                "building_height_sources": height_sources,
                 "building_height_fill_m": fill, "building_cells": int((building > 0).sum()),
                 "tree_cells": int((canopy > 0).sum()),
                 "land_cover_cells": {int(k): int(v) for k, v in zip(*np.unique(land, return_counts=True))},

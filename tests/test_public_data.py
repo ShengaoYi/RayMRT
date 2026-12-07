@@ -63,3 +63,23 @@ def test_degree_tiles_cover_the_box():
     site = p.area(point=(33.999, -112.001), size=1000)          # straddles 34 N and 112 W
     assert set(p._degree_tiles(site, 1.0, 1)) == {(33, -113), (33, -112), (34, -113), (34, -112)}
     assert p._degree_tiles(site, 1.0, 3) == [(33, -114)]
+
+
+def test_gba_tile_names():
+    assert p.gba_tiles(-112.06, 33.45, -112.05, 33.46) == ["w115_n35_w110_n30"]
+    assert p.gba_tiles(-0.1, 51.4, 0.1, 51.6) == ["w005_n55_e000_n50", "e000_n55_e005_n50"]
+    assert p.gba_tiles(6.0, -0.1, 7.0, 0.1) == ["e005_n00_e010_s05", "e005_n05_e010_n00"]
+
+
+def test_overlap_heights_take_the_most_covering_building():
+    import geopandas as gpd
+    from shapely.geometry import box
+    targets = gpd.GeoDataFrame(geometry=[box(0, 0, 10, 10), box(20, 0, 30, 10), box(40, 0, 50, 10)],
+                               crs="EPSG:32612", index=[3, 7, 9])
+    sources = gpd.GeoDataFrame({"height": [5.0, 12.0, 30.0]},
+                               geometry=[box(0, 0, 4, 10), box(4, 0, 10, 10), box(48, 0, 60, 10)], crs="EPSG:32612")
+    out = p.overlap_heights(targets, sources)
+    assert out[3] == 12.0                                        # 60 % beats 40 %
+    assert np.isnan(out[7])                                      # nothing there
+    assert np.isnan(out[9])                                      # only 20 % covered
+    assert list(out.index) == [3, 7, 9]
