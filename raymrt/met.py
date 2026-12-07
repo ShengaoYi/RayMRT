@@ -219,8 +219,9 @@ def from_station(met, station, timezone=None, max_gap_hours=2.0):
         times = pd.to_datetime(table["time"])
         table["time"] = (times.dt.tz_localize(timezone or "UTC") if times.dt.tz is None else times).dt.tz_convert("UTC")
     table = table.dropna(subset=["ta"]).sort_values("time")
-    x = table.time.astype("int64").to_numpy() / 3.6e12            # hours
-    target = met.time.astype("int64").to_numpy() / 3.6e12
+    epoch = pd.Timestamp("1970-01-01", tz="UTC")                  # hours since 1970, whatever the time unit
+    x = ((table.time - epoch) / pd.Timedelta(hours=1)).to_numpy(float)
+    target = ((met.time - epoch) / pd.Timedelta(hours=1)).to_numpy(float)
     if target.min() < x.min() - 1e-9 or target.max() > x.max() + 1e-9:
         raise ValueError("the station series does not cover the forcing's period")
     after = np.searchsorted(x, target)

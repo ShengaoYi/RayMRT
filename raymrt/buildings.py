@@ -104,7 +104,7 @@ def building_kwargs(ids, table, building, materials=None):
                 out[f"{prop}_rasters"][key] = np.where(known, values[row], np.nan)
         column = f"{part}_material"
         if column in table:
-            names = table[column].where(table[column].notna(), None)
+            names = [None if pd.isna(n) else n for n in table[column]]          # pandas 3 strings: NaN, not None
             used = sorted({str(n).strip() for n in names if n is not None and str(n).strip()})
             missing = [n for n in used if n not in library[part]]
             if missing:
