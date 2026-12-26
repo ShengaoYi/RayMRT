@@ -1,0 +1,1 @@
+{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"Phoenix example"},"geometry":{"type":"Polygon","coordinates":[[[-112.0546,33.4561],[-112.0542,33.4561],[-112.0542,33.4564],[-112.0545,33.4565],[-112.0546,33.4561]]]}}]}

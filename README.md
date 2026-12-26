@@ -1,6 +1,6 @@
 # RayMRT
 
-[Paper on arXiv](https://arxiv.org/abs/2612.39453) · [v1.1.0 on Zenodo](https://doi.org/10.5281/zenodo.25669150) · [Examples](examples/) · [Performance](#performance) · [Citation](#citation-and-licence)
+[Install from PyPI](https://pypi.org/project/raymrt/) · [Boundary quickstart](#from-a-boundary-to-a-map) · [Paper on arXiv](https://arxiv.org/abs/2612.39453) · [v1.1.0 on Zenodo](https://doi.org/10.5281/zenodo.25669150) · [Examples](examples/) · [Performance](#performance) · [Citation](#citation-and-licence)
 
 RayMRT maps pedestrian mean radiant temperature (Tmrt) from building, terrain and
 tree-height rasters and hourly weather data. It runs on CPUs and CUDA GPUs using
@@ -28,29 +28,124 @@ in **20 s on a B200 MIG slice** or **142 s on 16 CPU threads** with the
 
 ## Install
 
+Use Python 3.10 or newer. To install RayMRT or replace the old 0.0.1 placeholder:
+
+```sh
+python -m pip install --upgrade raymrt
 ```
-pip install torch            # the build for your CUDA version, or the CPU build
-pip install -e ".[public]"   # from a clone of this repository; [public] adds the public-data inputs
+
+For the boundary example below, install the public-data readers and optional CPU kernels:
+
+```sh
+python -m pip install --upgrade "raymrt[public,cpu]"
 ```
 
-## Use
+For NVIDIA GPUs, choose a [CUDA-enabled build of PyTorch](https://pytorch.org/get-started/locally/)
+for your system. Check the environment with
+`python -c "import raymrt, torch; print(raymrt.__version__, torch.cuda.is_available())"`.
+The second value can be False on CPU machines, including Macs.
 
-The `examples/` folder has three scripts, each with a configuration block at the top:
+## From a boundary to a map
 
-1. `01_public_inputs.py`: rasters, forcing and a city station for any point or boundary file;
-2. `02_run_area.py`: a run on an area: Tmrt, radiation, surface temperature and thermal-index maps;
-3. `03_city_tiles.py`: a city in tiles, as a job array on a GPU cluster.
+Download [run_boundary.py](https://raw.githubusercontent.com/ShengaoYi/RayMRT/main/examples/run_boundary.py)
+and the [Phoenix example polygon](https://raw.githubusercontent.com/ShengaoYi/RayMRT/main/examples/phoenix.geojson)
+into the same folder, then run the following command there. These are standalone
+examples for the PyPI package, so you do not need to clone the repository.
 
-In code:
+```sh
+python run_boundary.py phoenix.geojson --date 2020-08-18 --numba --threads 2 --margin 10 --out demo
+```
+
+Open **`demo/tmrt_boundary.tif`** in QGIS. Each band gives pedestrian Tmrt in °C
+for one local hour, with the midpoint in its band description. The example
+uses a small margin to keep the download and computation manageable. For a
+study, check sensitivity to the margin and the input data before interpreting results.
+
+For your own area, provide a polygon GeoJSON, GeoPackage or shapefile with a
+coordinate system. Features are combined. Use a new output directory for each run.
+
+```sh
+python run_boundary.py district.gpkg --date 2024-07-15 --dry-run
+python run_boundary.py district.gpkg --date 2024-07-15 --days 2 --out district-run
+```
+
+The dry run reports the UTM grid size without downloading anything. The second
+command downloads data, builds a 1 m grid, repeats the first day twice for
+thermal spin-up, runs the model, then masks and crops Tmrt to the boundary.
+The default 150 m margin lets nearby trees and buildings cast shadows. The
+entire bounding rectangle and margin must fit in memory. Start with a block
+and use [tiling](examples/03_city_tiles.py) for large areas.
+
+- **Outputs**. `inputs/manifest.json` records sources, height estimates and run
+  settings. Inspect `inputs/DSM.tif`, `DEM.tif`, `Trees.tif`, `LandCover.tif` and
+  `Inside.tif` for coverage. The original maps in `maps/` include the margin.
+- **Compute**. The default selects CUDA when available, otherwise CPU. Use
+  `--device cpu --numba --threads 8` for Numba, or `--device cuda` for CUDA
+  PyTorch. The [optional native CUDA kernels](#accelerated-execution) require
+  a separate build. Use `--comfort` for UTCI, PET, SET* and WBGT.
+- **Timing**. Dates are local. Set `--timezone Europe/Paris` to override automatic
+  time-zone selection. Change the grid with `--resolution 2`, the margin with
+  `--margin 200` or spin-up with `--spinup-days 0`. See `python run_boundary.py --help`.
+
+### Choose input sources
+
+| Input | Command option | Source or interpretation |
+|---|---|---|
+| Buildings | `--buildings overture` (default) | Overture Maps footprints and height, then 3 m per reported floor |
+| Buildings | `--buildings gba` | GlobalBuildingAtlas footprints and heights via Earth Engine |
+| Buildings | `--buildings overture+gba` | Keep Overture footprints and use overlapping GBA buildings to fill unresolved heights |
+| Missing building heights | `--height-fill 6` | Set a final fallback in metres. Otherwise use the local median, or 6 m when no height is known |
+| Tree canopy | `--canopy meta` (default) | Meta/WRI 1 m canopy height. Heights below `--min-tree-height 2` and trees on buildings are excluded |
+| Tree canopy | `--canopy trees.tif` or `--canopy none` | Local canopy height above ground in metres, first band with CRS, or a treeless scenario. Missing pixels count as zero |
+| Terrain | `--terrain auto`, `usgs`, `copernicus`, `gem15` | Auto tries USGS 3DEP in its US search region and falls back to Copernicus GLO-30. Google GEM-15 DTM requires Earth Engine |
+| Land cover and roads | Automatic | ESA WorldCover 2021 and Overture Maps roads |
+| Weather | `--weather open-meteo` (default) | [Open-Meteo Historical Weather](https://open-meteo.com/en/docs/historical-weather-api) at the polygon centroid. Use a historical date with complete data |
+| Weather | `--weather era5-land` | ERA5-Land via Earth Engine. Supply `--timezone` |
+| Weather | `--weather met.csv --time-label center` | Your hourly data. Supply `--timezone`. Labels can be `start`, `center` or `end` |
+
+For CSV input, include complete hours with `time,ta,rh,wind,kdown` (timestamp,
+°C, %, m/s, W/m²). UTC timestamps with explicit offsets avoid ambiguous local
+times. The default weather route uses preceding-hour solar radiation and
+averages consecutive temperature, humidity and wind-speed samples. RayMRT
+estimates downward longwave radiation when unavailable. These defaults differ
+from the paper's meteorological forcing. The [station example](examples/01_public_inputs.py)
+also retrieves NOAA ISD observations.
+
+For Earth Engine sources, authenticate once with
+`python -c "import ee; ee.Authenticate()"` and pass your enabled project ID:
+
+```sh
+python run_boundary.py district.geojson --date 2024-07-15 --timezone Europe/Paris --ee-project YOUR_PROJECT --buildings overture+gba --terrain gem15 --weather era5-land --canopy trees.tif --out paris
+```
+
+Public downloads send location information to the selected providers. The
+default weather request sends the centroid and dates to [Open-Meteo](https://open-meteo.com/).
+Credit the providers and check their [terms](https://open-meteo.com/en/terms) and
+[data licences](NOTICE.md). The free Open-Meteo API and GBA are for non-commercial use.
+A 1 m grid does not imply that all input data have 1 m resolution or describe
+the requested year. Verify local heights, coverage and time zones.
+
+## Use your own rasters
+
+For a fully local run, see [02_run_area.py](examples/02_run_area.py). Set the
+input paths and timezone, and set `STATION = None` to keep your own air temperature.
+The DSM should contain ground elevation plus building height. Supply tree height
+above ground separately. The following example uses a projected grid in metres.
 
 ```python
+from raymrt.device import pick_device
 from raymrt.met import prepare_forcing, read_met
 from raymrt.rasters import read_domain
 from raymrt.runner import Settings, run
+from raymrt.solar import grid_convergence, to_lonlat
 
+zone = "America/Phoenix"
 domain = read_domain("DSM.tif", "DEM.tif", "Trees.tif", land_cover="LandCover.tif")
-forcing = prepare_forcing(read_met("met.csv"), latitude, longitude, time_label="end")
-run(domain, forcing, Settings(device="cuda"), "outputs/")
+x, y = domain.centre()
+lon, lat = to_lonlat(domain.crs, x, y)
+forcing = prepare_forcing(read_met("met.csv", zone), lat, lon,
+                          grid_convergence(domain.crs, x, y), time_label="end")
+run(domain, forcing, Settings(device=pick_device("auto"), timezone=zone), "outputs/")
 ```
 
 ## Performance
@@ -97,14 +192,14 @@ time using unrounded medians.
 ## Accelerated execution
 
 The default installation keeps the PyTorch path. Choose one profile in a fresh
-shell **before importing RayMRT**. These examples use a source checkout.
+shell **before importing RayMRT**. These examples use the installed PyPI package.
 They select the kernels used for the timing experiments. The example scripts
 have their own model settings and do not reproduce the paper workloads by default.
 
 ### CPU with Numba
 
 ```sh
-python -m pip install -e ".[cpu]"
+python -m pip install --upgrade "raymrt[cpu]"
 unset RAYMRT_LIB
 export RAYMRT_CPU_TRACE=numba
 export OMP_NUM_THREADS=16 MKL_NUM_THREADS=16 NUMBA_NUM_THREADS=16
@@ -120,18 +215,21 @@ Set `NUMBA_CACHE_DIR` to a writable directory if the package location is read-on
 ### CUDA on Linux
 
 Use a CUDA-enabled PyTorch installation and a CUDA toolkit supporting the
-target GPU. From the repository root, compile on the target machine and
+target GPU. Compile on the target machine and
 load only a library built from trusted source. The wheel includes the CUDA
 source, not a platform-specific binary.
 
 ```sh
 unset RAYMRT_CPU_TRACE
+src=$(python -c 'from pathlib import Path; import raymrt; print(Path(raymrt.__file__).with_name("march.cu"))')
 mkdir -p build
-nvcc -std=c++17 -O3 --fmad=false --prec-div=true --ftz=false -arch=native -Xcompiler -fPIC -shared raymrt/march.cu -o build/march.so
+nvcc -std=c++17 -O3 --fmad=false --prec-div=true --ftz=false -arch=native -Xcompiler -fPIC -shared "$src" -o build/march.so
 export RAYMRT_LIB="$PWD/build/march.so"
 export OMP_NUM_THREADS=4 CUBLAS_WORKSPACE_CONFIG=:4096:8
 export RAYMRT_OPT=cuda_columns,index,repeat,static,cuda_light,pack,graph,cuda_static,coeff,surface,sensors,tm_gpu,small_ids,grid_rays,bounded,exchange_graph,pair,crown_bits,lw_tail,edge_columns,delta_exchange,solar_store,exchange_inputs,hit_ids,wide_surface,edge_guess,lw_codes,lw_rows,lw_update,layer_sweep,ray_blocks,ped_stream
 ```
+
+For the boundary workflow, run `python run_boundary.py phoenix.geojson --date 2020-08-18 --device cuda --margin 10 --out gpu-demo` in this shell.
 
 ### Timing configuration
 
