@@ -36,6 +36,7 @@ import math
 
 import numpy as np
 import torch
+from ._perf import OPT
 
 SBC = 5.67051e-8
 RHO_CP = 1.2 * 1005.0        # J m-3 K-1, air
@@ -122,6 +123,9 @@ class WallConduction:
         self.newton_iterations = int(newton_iterations)
         self.temperature = None                                    # (voxels, nodes), deg C
         self.conducted_in = torch.zeros(self.n_voxels, dtype=self.dtype, device=self.device)
+        # mean heat flux from the inner surface into the room over the last advance, h_in (T_N - t_in), W m-2
+        # (positive: the wall heats the room; read by raymrt/energy.py)
+        self.inner_flux = torch.zeros(self.n_voxels, dtype=self.dtype, device=self.device)
 
     def _per_voxel(self, value):
         return torch.as_tensor(value, dtype=self.dtype, device=self.device).expand(self.n_voxels).clone()
@@ -195,18 +199,34 @@ class WallConduction:
         substeps = max(1, int(math.ceil(float(dt) / self.max_substep - 1e-9)))
         step = float(dt) / substeps
         g = self.conductance
-        c_dt = self.capacity / step
         n = self.n_cells
-        lower = torch.zeros_like(self.capacity)
-        upper = torch.zeros_like(self.capacity)
-        lower[:, 1:] = -g
-        upper[:, :-1] = -g
-        base_diag = c_dt.clone()
-        base_diag[:, :-1] += g
-        base_diag[:, 1:] += g
-        base_diag[:, n] += self.h_in
-        conducted = torch.zeros_like(self.conducted_in)
-        wet = bool(self.evaporating.any())
+        use_cache = "coeff" in OPT and not torch.is_inference_mode_enabled()
+        if use_cache:
+            key = (step, *((id(v), v._version) for v in (self.capacity, g, self.h_in)))
+        if use_cache and getattr(self, "_coeff_key", None) == key:
+            c_dt, lower, upper, base_diag = self._coeff
+        else:
+            c_dt = self.capacity / step
+            lower = torch.zeros_like(self.capacity)
+            upper = torch.zeros_like(self.capacity)
+            lower[:, 1:] = -g
+            upper[:, :-1] = -g
+            base_diag = c_dt.clone()
+            base_diag[:, :-1] += g
+            base_diag[:, 1:] += g
+            base_diag[:, n] += self.h_in
+            if use_cache:
+                self._coeff_key = key
+                self._coeff = c_dt, lower, upper, base_diag
+        if "cuda_static" in OPT and source.is_cuda and not self.evaporating.is_inference():
+            # Avoid one GPU reduction and host wait per material and hour.
+            mask = self.evaporating
+            if getattr(self, "_wet_mask", None) is not mask or self._wet_version != mask._version:
+                self._wet_value = bool(mask.any())
+                self._wet_mask, self._wet_version = mask, mask._version
+            wet = self._wet_value
+        else:
+            wet = bool(self.evaporating.any())
         if wet:
             if vapour_pressure is None:
                 raise ValueError("evaporating surfaces need the vapour pressure of the air")
@@ -214,15 +234,60 @@ class WallConduction:
             r_s = self.surface_resistance_day if daytime else self.surface_resistance_night
             # LE = c (e_s(T0) - e_a) / gamma, c = h_out r_a / (r_a + r_s), r_a = rho c_p / h_out
             c_latent = torch.where(self.evaporating, h_out / (1.0 + r_s * h_out / RHO_CP), torch.zeros_like(h_out))
+        boundary = ("boundary" in OPT and not wet and torch.device(self.device).type == "cpu"
+                    and not (source.requires_grad or self.temperature.requires_grad))
+        # Keep Torch powers in FP32. Fusing them changed rounding in the 64 m regression.
+        if boundary and "dry" in OPT and self.dtype == torch.float64 and self.newton_iterations > 0:
+            arrays = (self.temperature, c_dt, base_diag, g, eps, source, h_out, ta, self.h_in, t_in)
+            if not any(a.requires_grad for a in arrays):
+                from ._columns import dry
+                self.temperature, self.conducted_in, self.inner_flux = dry(arrays, substeps, self.newton_iterations, SBC)
+                self.latent = torch.zeros_like(self.conducted_in)
+                return self.temperature[:, 0]
+        args = (c_dt, base_diag, lower, upper, g, eps, source, h_out, ta, t_in)
+        if ("graph" in OPT and not wet and source.is_cuda and self.newton_iterations > 0
+                and not torch.cuda.is_current_stream_capturing()):
+            arrays = (self.h_in, self.temperature, *args)
+            if not any(x.requires_grad for x in arrays):
+                from ._graph import advance
+                return advance(self, arrays, substeps)
+        return self._substeps(substeps, *args, boundary, wet, c_latent if wet else None, e_a if wet else None)
+
+    def _substeps(self, substeps, c_dt, base_diag, lower, upper, g, eps, source, h_out, ta, t_in,
+                  boundary, wet, c_latent, e_a):
+        n = self.n_cells
+        conducted = torch.zeros_like(self.conducted_in)
+        released = torch.zeros_like(self.conducted_in)
         latent = torch.zeros_like(self.conducted_in)
         for _ in range(substeps):
             old = self.temperature
             rhs_base = c_dt * old
             rhs_base[:, n] += self.h_in * t_in
             guess = old[:, 0]
-            for _ in range(self.newton_iterations):
+            for iteration in range(self.newton_iterations):
                 tk = guess + 273.15
                 radiative = 4.0 * eps * SBC * tk ** 3
+                if boundary:
+                    from ._columns import solve
+                    d0 = base_diag[:, 0] + (radiative + h_out)
+                    r0 = rhs_base[:, 0] + (source - eps * SBC * tk ** 4 + radiative * guess + h_out * ta)
+                    new = solve(lower, base_diag, upper, rhs_base, d0, r0)
+                    guess = new[:, 0]
+                    continue
+                if ("edge_columns" in OPT and "cuda_columns" in OPT and not wet and base_diag.is_cuda
+                        and n in (12,14) and self.n_voxels and not any(a.requires_grad for a in
+                            (lower, upper, base_diag, rhs_base, source, eps, h_out, ta))):
+                    from ._native import edge_columns
+                    d0 = base_diag[:,0] + (radiative + h_out)
+                    r0 = rhs_base[:,0] + (source - eps * SBC * tk ** 4 + radiative * guess + h_out * ta)
+                    # Intermediate Newton iterations only need the exterior
+                    # temperature. The final iteration keeps the entire column.
+                    if "edge_guess" in OPT and iteration + 1 < self.newton_iterations:
+                        guess = edge_columns(lower,base_diag,upper,rhs_base,d0,r0,guess_only=True)
+                    else:
+                        new = edge_columns(lower,base_diag,upper,rhs_base,d0,r0)
+                        guess = new[:,0]
+                    continue
                 diag = base_diag.clone()
                 diag[:, 0] += radiative + h_out
                 rhs = rhs_base.clone()
@@ -235,15 +300,23 @@ class WallConduction:
                 guess = new[:, 0]
             self.temperature = new
             conducted += g[:, 0] * (new[:, 0] - new[:, 1]) / substeps
+            released += self.h_in * (new[:, n] - t_in) / substeps
             if wet:
                 latent += c_latent * (saturation_vapour_pressure(new[:, 0])[0] - e_a) / GAMMA / substeps
         self.latent = latent
         self.conducted_in = conducted          # mean heat flux from surface into the wall, W m-2
+        self.inner_flux = released
         return self.temperature[:, 0]
 
 
 def _thomas(lower, diag, upper, rhs):
     """Solve tridiagonal systems row-wise: one system per row of the inputs."""
+    if "cuda_columns" in OPT and diag.is_cuda and 0 < diag.shape[1] <= 32 and diag.shape[0]:
+        from ._native import cuda_columns
+        return cuda_columns(lower, diag, upper, rhs)
+    if "columns" in OPT and diag.device.type == "cpu" and not (diag.requires_grad or rhs.requires_grad):
+        from ._columns import solve
+        return solve(lower, diag, upper, rhs)
     n = diag.shape[1]
     c_prime = torch.empty_like(diag)
     d_prime = torch.empty_like(diag)

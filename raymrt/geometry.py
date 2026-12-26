@@ -190,6 +190,8 @@ class Scene:
         self.canopy_top = torch.as_tensor(self.canopy_top_np, dtype=dtype, device=self.device)
         self.canopy_base = torch.as_tensor(self.canopy_base_np, dtype=dtype, device=self.device)
         density = np.broadcast_to(np.asarray(leaf_area_density, float), h.shape)
+        # One-sided LAD in canopy_index order, independent of the optical coefficient.
+        self.crown_lad = torch.as_tensor(density[has_tree], dtype=dtype, device=self.device)
         self.crown_extinction = torch.as_tensor(np.where(has_tree, extinction_coefficient * density, 0.0),
                                                 dtype=dtype, device=self.device)        # per metre of path
 

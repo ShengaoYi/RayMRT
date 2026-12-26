@@ -250,27 +250,34 @@ class _Segments:
 
 def zone_field(grid, profile, direction_deg, canopy_top=None, canopy_base=None, attenuation=1.0, z0=None,
                zones=("displacement", "vortex", "cavity", "wake", "rooftop", "canyon", "tree_wake"),
-               facade_threshold=15.0, canyon_threshold=60.0, strip_width=None, blocks=None):
+               facade_threshold=15.0, canyon_threshold=60.0, strip_width=None, blocks=None, coefficients=None):
     """Initial wind on the grid faces from the profile and the empirical zones.
 
     Returns u0, v0, w0 (tensors on the grid's faces) and a dict with the zone
     code of every cell (``ZONE_CODE``) and the block geometry.
     ``strip_width``: width of the cross-wind strips (default res / 4).
-    ``blocks``: prepare_blocks(grid.height_np), to share it between directions."""
+    ``blocks``: prepare_blocks(grid.height_np), to share it between directions.
+    ``coefficients``: optional changes to the URock constants, for calibration
+    only: {"displacement": c} replaces 0.4 in the displacement zone,
+    {"wake": s} scales the wake deficit (weight 1 - s (Lr/Dy)^1.5 ...).
+    None (default): the URock values."""
     uc, vc, wc, info = zone_centres(grid, profile, direction_deg, canopy_top, canopy_base, attenuation, z0, zones,
-                                    facade_threshold, canyon_threshold, strip_width, blocks)
+                                    facade_threshold, canyon_threshold, strip_width, blocks, coefficients)
     u0, v0, w0 = faces_from_centres(grid, uc, vc, wc)
     return u0, v0, w0, info
 
 
 def zone_centres(grid, profile, direction_deg, canopy_top=None, canopy_base=None, attenuation=1.0, z0=None,
                  zones=("displacement", "vortex", "cavity", "wake", "rooftop", "canyon", "tree_wake"),
-                 facade_threshold=15.0, canyon_threshold=60.0, strip_width=None, blocks=None):
+                 facade_threshold=15.0, canyon_threshold=60.0, strip_width=None, blocks=None, coefficients=None):
     """The cell-centre stage of zone_field (numpy, float64): uc, vc, wc with
     zeros in solid cells, and the info dict. Needs of ``grid`` only its
     numpy attributes (height_np, shape, z_np, solid_np, res), so it can run
     in a worker process while the main process solves another direction."""
     res = grid.res
+    coefficients = coefficients or {}
+    c_disp = coefficients.get("displacement", 0.4)
+    s_wake = coefficients.get("wake", 1.0)
     width = res / 4 if strip_width is None else float(strip_width)
     cu, cv = components(direction_deg)
     labels, heights, geometry = prepare_blocks(grid.height_np) if blocks is None else blocks
@@ -301,6 +308,7 @@ def zone_centres(grid, profile, direction_deg, canopy_top=None, canopy_base=None
     seg = _segments(k_all, lo_all, hi_all, labels[rr_b, cc_b][own])
     walls_all = _Segments(*seg)
     walls_of = {}
+    jets = _jet_strips(walls_all, frames) if "channel" in zones else {}
     for b in frames:
         pick = seg[0] == b
         walls_of[b] = _Segments(*(a[pick] for a in seg))
@@ -311,12 +319,13 @@ def zone_centres(grid, profile, direction_deg, canopy_top=None, canopy_base=None
         sub = (slice(None), rows, cols)
         win = mask3 & (priority[sub] > p)
         if not win.any():
-            return
+            return win
         priority[sub][win] = p
         code[sub][win] = ZONE_CODE[name]
         along[sub][win] = (a if np.ndim(a) == 0 else a[win]) if a is not None else 0.0
         cross[sub][win] = (c if np.ndim(c) == 0 else c[win]) if c is not None else 0.0
         wvel[sub][win] = (w if np.ndim(w) == 0 else w[win]) if w is not None else 0.0
+        return win
 
     for b in order:
         f = frames[b]
@@ -352,7 +361,7 @@ def zone_centres(grid, profile, direction_deg, canopy_top=None, canopy_base=None
             top = frac * H * np.sqrt(np.clip(1 - rel ** 2, 0, None))
             m = ok[None] & (zc < top[None])
             if name == "displacement":
-                put(name, m, a=0.4 * (zc / H) ** 0.16 * vp(H) * np.ones_like(m, float), rows=rows, cols=cols)
+                put(name, m, a=c_disp * (zc / H) ** 0.16 * vp(H) * np.ones_like(m, float), rows=rows, cols=cols)
             else:
                 rel = np.where(ok, rel, 0.0)
                 a = -(0.6 * np.cos(np.pi * zc / (0.5 * H)) + 0.05) * 0.6 * np.sin(np.pi * rel)[None] * vp(H)
@@ -394,7 +403,11 @@ def zone_centres(grid, profile, direction_deg, canopy_top=None, canopy_base=None
                     c = (sg * np.sin(2 * np.abs(d_dn)) * (0.5 + 2 * q) * F)[None] * vp(H)
                     w = (-np.abs(0.5 * (1 - 2 * xi)) * (1 - 2 * (1 - xi)) * F)[None] * vp(H)
                     ones = np.ones_like(m, float)
-                    put("canyon", m, a=a * ones, c=c * ones, w=w * ones, rows=rows, cols=cols)
+                    won = put("canyon", m, a=a * ones, c=c * ones, w=w * ones, rows=rows, cols=cols)
+                    if "channel" in zones and won.any():
+                        lat = _channel_flow(jets, ob, k_win, gap, width, valid)
+                        add = lat[None] * profile(z)[:, None, None]
+                        cross[(slice(None), rows, cols)][won] += add[won]
         if "cavity" in zones:
             ok = air2 & (dy_dn > 0) & (rel_c < 1)
             m = ok[None] & (zc < cav_top[None])
@@ -408,7 +421,8 @@ def zone_centres(grid, profile, direction_deg, canopy_top=None, canopy_base=None
             w_top = H * np.sqrt(np.clip(1 - rel_w ** 2, 0, None))
             m = ok[None] & (zc < w_top[None]) & (zc >= cav_top[None])
             with np.errstate(invalid="ignore", divide="ignore"):
-                weight = 1 - (lc / np.maximum(dy_dn, 1e-9))[None] ** 1.5 * np.clip(1 - (zc / H) ** 2, 0, None) ** 0.75
+                deficit = (lc / np.maximum(dy_dn, 1e-9))[None] ** 1.5 * np.clip(1 - (zc / H) ** 2, 0, None) ** 0.75
+                weight = 1 - (deficit if s_wake == 1.0 else s_wake * deficit)
             sub = (slice(None), rows, cols)
             new = m & ~wake_set[sub]                       # the most upstream wake weights a point
             wake_weight[sub][new] = weight[new]
@@ -463,6 +477,59 @@ def faces_from_centres(grid, uc, vc, wc):
     air = torch.as_tensor(~grid.solid_np, device=dev)
     u0, v0, w0 = _to_faces_torch(f64(uc), f64(vc), f64(wc), air)
     return tuple(a.to(grid.dtype) for a in (u0, v0, w0))
+
+
+CHANNEL_DECAY = 4.0              # decay length of the along-street flow, in street widths
+
+
+def _jet_strips(walls, frames):
+    """Strips where an upwind facade gets the open approach flow (a "jet"
+    from a street along the wind): no wall upstream in the strip, or the
+    upstream wall farther than the cavity of its block. Returns, per block
+    label, the sorted jet strip indices and the length of the run of
+    contiguous jet strips each belongs to."""
+    k, lab, lo, hi = walls.k, walls.lab, walls.lo, walls.hi
+    n = k.size
+    same = np.zeros(n, bool)
+    same[1:] = k[1:] == k[:-1]
+    gap = np.full(n, np.inf)
+    gap[1:] = np.where(same[1:], lo[1:] - hi[:-1], np.inf)
+    prev_lr = np.zeros(n)
+    prev_lr[1:] = np.where(same[1:], [frames[b]["Lr"] if b in frames else 0.0 for b in lab[:-1]], 0.0)
+    open_ = gap > prev_lr
+    out = {}
+    for b in np.unique(lab[open_]):
+        ks = np.unique(k[open_ & (lab == b)])
+        run = np.ones(ks.size, int)
+        starts = np.r_[0, np.nonzero(np.diff(ks) > 1)[0] + 1, ks.size]
+        for a0, a1 in zip(starts[:-1], starts[1:]):
+            run[a0:a1] = a1 - a0
+        out[int(b)] = (ks, run)
+    return out
+
+
+def _channel_flow(jets, ob, k, gap, width, valid):
+    """Along-street (cross-wind) flow in a street canyon in front of block
+    ``ob``, fed by the nearest jet on the same facade: the jet's flux split
+    in two, v = U(z) min(1, W_jet / (2 S)) exp(-d / (CHANNEL_DECAY S)),
+    pointing away from the jet (+t or -t). Returns the factor on U(z) (2-D)."""
+    out = np.zeros(k.shape)
+    for b in np.unique(ob[valid]):
+        if int(b) not in jets:
+            continue
+        ks, run = jets[int(b)]
+        sel = valid & (ob == b)
+        kk = k[sel]
+        i = np.clip(np.searchsorted(ks, kk), 1, ks.size - 1) if ks.size > 1 else np.zeros(kk.size, int)
+        lo_k, hi_k = ks[np.maximum(i - 1, 0)], ks[i]
+        near = np.where(np.abs(kk - lo_k) <= np.abs(kk - hi_k), lo_k, hi_k)
+        w_jet = run[np.searchsorted(ks, near)] * width
+        d = np.abs(kk - near) * width
+        S = gap[sel]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            f = np.minimum(1.0, w_jet / (2 * S)) * np.exp(-d / (CHANNEL_DECAY * S))
+        out[sel] = np.where(d > 0, np.sign(kk - near) * f, 0.0)
+    return out
 
 
 def _to_faces_torch(uc, vc, wc, air):

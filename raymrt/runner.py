@@ -30,11 +30,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+from ._perf import OPT
+from ._geometry_cache import GeometryCache, geometry_key
 
 from . import comfort
 from .body import mean_radiant_temperature
 from .convection import jurges, teb_canyon_wind, urban_morphology
 from .geometry import GROUND
+from .bmat import wall_kwargs
 from .buildings import building_kwargs
 from .model import BRICK, CONCRETE_ROOF, LAND_COVER, SurfaceModel, land_cover
 from .pedestrian import Pedestrians
@@ -103,6 +106,14 @@ class Settings:
     h_in: float = 8.0
     land_cover_table: dict | None = None      # default model.LAND_COVER
     building_materials: dict | None = None    # {"wall": {name: layers}, "roof": {...}} added to buildings.MATERIALS
+    # BMAT walls (SOLWEIG-GPU inputs, raymrt/bmat.py): used when read_domain got wall_material or
+    # wall_albedo, or when wall_scenario gives uniform_albedo. wall_materials: JSON path or {code: properties}
+    # (config/bmat_materials.json); wall_scenario: uniform_albedo, albedo_offset, albedo_floor, albedo_max;
+    # wall_backing: layers put behind every material (None: the material layer alone)
+    wall_materials: str | dict | None = None
+    default_wall_material: int = 100
+    wall_scenario: dict | None = None
+    wall_backing: list | None = None
     soil_water: float = 1.0             # relative extractable water of grass (1 field capacity, 0 wilting point)
     max_substep: float = 600.0
     newton_iterations: int = 2
@@ -112,6 +123,7 @@ class Settings:
     precision: str = "float64"          # "float32": half the memory, faster on GPUs; see design_CN.md
     device: str = "cpu"
     timezone: str = "UTC"               # for band names and output_hours
+    crown_scattering: float | None = None  # opt-in isotropic volume exchange, fixed leaf T = Ta
 
 
 def _model_kwargs(domain, scene, settings):
@@ -150,6 +162,16 @@ def _model_kwargs(domain, scene, settings):
             default = default if isinstance(default, dict) else {"default": default}
             layers[part] = {**default, **constructions}
         kwargs["_building_summary"] = summary
+    scenario = dict(settings.wall_scenario or {})
+    if "wall_material" in domain.extra or "wall_albedo" in domain.extra or scenario.get("uniform_albedo") is not None:
+        building = (scene.kind[:scene.n_top] != GROUND).reshape(scene.rows, scene.cols).cpu().numpy()
+        extra, summary = wall_kwargs(building, domain.extra.get("wall_material"), domain.extra.get("wall_albedo"),
+                                     settings.wall_materials, settings.default_wall_material,
+                                     backing=settings.wall_backing, **scenario)
+        for name in ("albedo_rasters", "emissivity_rasters", "material_rasters"):   # BMAT wins on the walls
+            kwargs.setdefault(name, {})["wall"] = extra[name]["wall"]
+        kwargs.setdefault("layers", {})["wall"] = extra["layers"]["wall"]
+        kwargs["_wall_summary"] = summary
     return kwargs
 
 
@@ -244,6 +266,25 @@ def _indices(settings, pressure, ta, rh, wind, tmrt, k, lw, direct_normal, altit
     return out
 
 
+def _setup_solar_cache(model):
+    """Scope repeated shortwave to a single solve with immutable surface optics."""
+    scene = model.scene
+    if scene.n_elements <= 250_000:
+        model._repeat_sw = {}
+    elif "solar_store" in OPT and not model.volume_crowns:
+        # Direct, incident, absorbed and reflected arrays. Reserve room for
+        # graph capture and pedestrians. Never evict earlier daylight hours.
+        budget = 2 * 1024**3
+        if torch.device(scene.device).type == "cuda":
+            free, _ = torch.cuda.mem_get_info(scene.device)
+            reserved = torch.cuda.memory_reserved(scene.device)
+            live = torch.cuda.memory_allocated(scene.device)
+            budget = min(budget, max(0, free + reserved - live - 6 * 1024**3))
+        per_hour = 4 * scene.n_elements * torch.empty((), dtype=scene.dtype).element_size()
+        model._repeat_limit = min(24, budget // per_hour)
+        model._repeat_sw = {}
+
+
 def _spinup(forcing, days):
     """The first day of ``forcing`` repeated ``days`` times, then all of it.
     Returns the steps and a flag per step: True for the real (not spin-up) steps."""
@@ -254,34 +295,67 @@ def _spinup(forcing, days):
     return steps, np.r_[np.zeros(len(first) * days, bool), np.ones(len(forcing), bool)]
 
 
-def run(domain, forcing, settings=None, out_dir=None, points=None, cache_dir=None, log=print, window=None):
+def run(domain, forcing, settings=None, out_dir=None, points=None, cache_dir=None, log=print, window=None,
+        on_step=None, geometry_cache=None):
     """Run the surface model through ``forcing`` (met.prepare_forcing) and
     write the rasters to ``out_dir`` (None: nothing written). ``points``:
     optional (N, 2) projected x, y; their series go to points.csv.
     Returns a dict with the maps (numpy, (steps, rows, cols)), the band
     times and the point table. ``window``: (row0, row1, col0, col1), the
-    cells that get pedestrian maps (default all; tiles use their core)."""
+    cells that get pedestrian maps (default all; tiles use their core).
+    ``on_step(model, local_time)``: optional, called after every step past
+    the spin-up (e.g. to keep wall temperatures). Pass the same GeometryCache
+    to sequential runs to retain surface and gridded pedestrian visibility.
+    GeometryCache(directory=path) also reuses snapshots from a trusted local directory.
+    Callbacks bypass it unless GeometryCache(readonly_callbacks=True) explicitly
+    promises read-only geometry access. Never mutate cached tensors via NumPy,
+    .data or native pointers. Forcing and heat profiles always restart."""
     settings = settings or Settings()
     started = time.time()
     scene, datum = build_scene(domain, settings.building_threshold, settings.min_tree_height,
                                settings.trunk_fraction, settings.min_crown_base, settings.leaf_area_density,
                                settings.extinction_coefficient, slanted_walls=settings.slanted_walls,
                                device=settings.device, dtype=getattr(torch, settings.precision))
-    table = _visibility(scene, settings, cache_dir)
+    volume = settings.crown_scattering is not None and scene.n_tree > 0
+    # Inference tensors lack version counters. Never cache their storage.
+    if volume or torch.is_inference_mode_enabled() or (
+            on_step is not None and not getattr(geometry_cache, "readonly_callbacks", False)):
+        geometry_cache = None
+    if getattr(geometry_cache, "directory", None) is not None:
+        # Never populate a versioned snapshot from a legacy visibility file.
+        visibility_dir = None
+    else:
+        visibility_dir = cache_dir
+    if geometry_cache is None:
+        table = None if volume else _visibility(scene, settings, cache_dir)
+    else:
+        table = geometry_cache.visibility(geometry_key(domain, scene, settings),
+                                          lambda: _visibility(scene, settings, visibility_dir))
     log(f"scene {scene.rows} x {scene.cols} cells of {domain.res:g} m: {scene.n_elements} elements "
         f"({scene.n_wall} wall, {scene.n_tree} tree); visibility {time.time() - started:.0f} s")
     model_kwargs = _model_kwargs(domain, scene, settings)
     building_summary = model_kwargs.pop("_building_summary", None)
+    wall_summary = model_kwargs.pop("_wall_summary", None)
     model = SurfaceModel(scene, settings.n_theta, settings.n_phi, cells=settings.cells, h_in=settings.h_in,
                          t_in=settings.t_in, table=table, shortwave_tolerance=settings.tolerance,
                          longwave_tolerance=settings.tolerance, max_substep=settings.max_substep,
                          newton_iterations=settings.newton_iterations, sun_samples=settings.sun_samples,
                          direct_cache={}, anisotropic_sky=settings.anisotropic_sky,
+                         crown_scattering=settings.crown_scattering,
                          albedo_angular=settings.albedo_angular,
                          albedo_reference_cosine=settings.albedo_reference_cosine, **model_kwargs)
+    if volume:
+        log(f"crown exchange {time.time() - started:.1f} s: {model.radiation.diagnostics}")
+    elif "repeat" in OPT and settings.spinup_days and on_step is None:
+        _setup_solar_cache(model)
     if building_summary:
         log("per-building properties: {buildings_in_domain} buildings of the table in the domain, "
             "{cells_with_properties} of {building_cells} building cells covered".format(**building_summary))
+    if wall_summary:
+        log("BMAT walls: {labelled_cells} of {building_cells} building cells labelled, {albedo_override_cells} with "
+            "their own albedo, mean wall albedo {mean_wall_albedo:.3f}; cells by material {cells_by_material}"
+            .format(**wall_summary) + (f"; unknown codes (default used) {wall_summary['unknown_codes']}"
+                                        if wall_summary["unknown_codes"] else ""))
     wind_factor, shape = _canyon_wind_factor(domain, settings)
     scene_wind = _scene_wind(domain, scene, datum, forcing, settings, cache_dir, log)
     if shape and scene_wind is None:
@@ -304,12 +378,15 @@ def run(domain, forcing, settings=None, out_dir=None, points=None, cache_dir=Non
     xy = np.column_stack([(cols + 0.5) * domain.res, (rows + 0.5) * domain.res])
     walker_args = (settings.pedestrian_height, settings.n_mu, settings.n_phi_pedestrian)
     started = time.time()
-    batches = [Pedestrians(scene, xy[s:s + settings.point_chunk], *walker_args)
-               for s in range(0, len(xy), settings.point_chunk)]
+    def build_batches():
+        return [Pedestrians(scene, xy[s:s + settings.point_chunk], *walker_args, volume_crowns=volume)
+                for s in range(0, len(xy), settings.point_chunk)]
+    batches = (build_batches() if geometry_cache is None else
+               geometry_cache.pedestrians(scene, xy, walker_args, settings.point_chunk, build_batches))
     point_walkers = None
     if points is not None:
         px, py = domain.xy_to_model(np.asarray(points)[:, 0], np.asarray(points)[:, 1])
-        point_walkers = Pedestrians(scene, np.column_stack([px, py]), *walker_args)
+        point_walkers = Pedestrians(scene, np.column_stack([px, py]), *walker_args, volume_crowns=volume)
     log(f"{len(xy)} pedestrian points ({settings.n_mu * settings.n_phi_pedestrian} directions): "
         f"{time.time() - started:.0f} s")
 
@@ -347,6 +424,8 @@ def run(domain, forcing, settings=None, out_dir=None, points=None, cache_dir=Non
                 element_wind = wind_coupling.effective_wind(element_wind, w_star, settings.gust_beta)
                 cell_wind = wind_coupling.effective_wind(cell_wind, w_star, settings.gust_beta)
             h_out = torch.as_tensor(jurges(element_wind), dtype=scene.dtype, device=scene.device)
+        if hasattr(model, "_repeat_sw") and real[i] and step.time >= forcing.time.iloc[0] + pd.Timedelta(days=1):
+            del model._repeat_sw
         model.step(step.dt, step.altitude, step.azimuth, step.direct_normal, step.diffuse, step.ta,
                    step.sky_longwave, h_out=h_out, day_of_year=step.day_of_year, relative_humidity=step.rh)
         h_top = h_out[tops] if torch.is_tensor(h_out) else h_out
@@ -354,6 +433,8 @@ def run(domain, forcing, settings=None, out_dir=None, points=None, cache_dir=Non
         if not real[i]:
             continue
         index, real_index = real_index, real_index + 1
+        if on_step is not None:
+            on_step(model, local.iloc[index])
         if solar is not None:
             solar.add(step.dt, step.altitude, step.azimuth, step.direct_normal, step.ta)
         used.append({"wind_at_surfaces": float(np.mean(element_wind)), "heat_flux": heat_flux, "w_star": w_star})
@@ -376,16 +457,26 @@ def run(domain, forcing, settings=None, out_dir=None, points=None, cache_dir=Non
             continue
         maps["tsurf"][band] = model.temperature[:scene.n_top].reshape(scene.rows, scene.cols).cpu().numpy()
         start = 0
-        for walkers in batches:
-            k, lw, lit = walkers.from_model(model.fluxes)
-            tm = mean_radiant_temperature(k, lw, step.direct_normal, step.altitude, step.azimuth, lit,
-                                          settings.body, settings.abs_k, settings.abs_l)
+        six = None
+        if (not volume and {"tm_gpu", "pack"} <= OPT and "separate" not in OPT and scene.device.type == "cuda"
+                and settings.body == "six" and "wbgt" not in settings.indices):
+            six = settings.abs_k, settings.abs_l
+        # Keep the original per-chunk path for default settings and volume crowns.
+        values = (Pedestrians.batched(batches, model.fluxes, six=six)
+                  if OPT and not volume else (w.from_model(model.fluxes) for w in batches))
+        for walkers, result in zip(batches, values):
+            if six is None:
+                k, lw, lit = result
+                tm = mean_radiant_temperature(k, lw, *sun, lit, settings.body, settings.abs_k, settings.abs_l)
+                lateral = lw[:, 2:6].mean(axis=1)
+            else:
+                k, lw, lit, tm, lateral = result
             direct = step.direct_normal * max(math.sin(math.radians(step.altitude)), 0.0) * lit
             r, c = rows[start:start + walkers.n_points], cols[start:start + walkers.n_points]
             speed = wind_at(r, c)
             index_values = _indices(settings, pressure, step.ta, step.rh, speed, tm, k, lw, *sun, lit)
             for name, value in (("tmrt", tm), ("kdown", k[:, 0] + direct), ("kup", k[:, 1]), ("ldown", lw[:, 0]),
-                                ("lup", lw[:, 1]), ("lside", lw[:, 2:6].mean(axis=1)), ("sunlit", lit),
+                                ("lup", lw[:, 1]), ("lside", lateral), ("sunlit", lit),
                                 ("wind", speed), *index_values.items()):
                 maps[name][band, r, c] = value
             start += walkers.n_points

@@ -19,6 +19,7 @@ import numpy as np
 import torch
 
 from .conduction import WallConduction
+from ._perf import OPT
 from .geometry import GROUND, ROOF, TREE, WALL
 from .radiation import Radiation
 from .sky import PerezSky
@@ -50,7 +51,10 @@ class SurfaceModel:
     Walls and roofs have a room at ``t_in`` behind them (coefficient
     ``h_in``); the bottom of the ground is adiabatic.
 
-    Trees: crowns dim every ray that crosses them (Beer-Lambert, set by the
+    crown_scattering: set a single-scattering albedo in [0,1] to opt into
+    reciprocal volume exchange and fluxes["crown"] in W per column.
+    None retains the following legacy tree treatment. Crowns dim every
+    ray that crosses them (Beer-Lambert, set by the
     scene's leaf area density), for the direct beam, the sky, and the short-
     and longwave from other surfaces alike; this part is verified against
     exact transmittances. The blocked share of a ray sees the foliage instead:
@@ -60,7 +64,8 @@ class SurfaceModel:
     towards viewers below. This scattering is a simple closure, not verified.
 
     ``evaporation``: {ground material code: {"rew": relative extractable
-    soil water, default 1}}; ground cells with these codes (grass) lose
+    soil water, default 1, "rew_critical": stress threshold, default 0.4}}.
+    Ground cells with these codes (grass) lose
     latent heat (conduction.WallConduction.set_evaporation), and ``step``
     then needs ``relative_humidity``. land_cover() sets it for grass."""
 
@@ -69,7 +74,8 @@ class SurfaceModel:
                  shortwave_tolerance=0.01, longwave_tolerance=0.01,
                  newton_iterations=3, sun_samples=16, direct_cache=None, anisotropic_sky=False,
                  albedo_rasters=None, emissivity_rasters=None, material_rasters=None, element_materials=None,
-                 evaporation=None, albedo_angular=0.0, albedo_reference_cosine=0.9):
+                 evaporation=None, albedo_angular=0.0, albedo_reference_cosine=0.9,
+                 crown_scattering=None):
         """``direct_cache``: a dict; the sunlit pattern of every sun position
         met is kept in it and reused (repeated days, several runs on the same
         scene). ``sun_samples``: points per element for the sunlit fraction.
@@ -104,9 +110,19 @@ class SurfaceModel:
                     raise ValueError(f"{name} raster values must be between 0 and 1")
         self.is_tree = scene.kind == TREE
         self.exterior_albedo, self.exterior_emissivity = albedo["ground"], emissivity["ground"]
-        if table is None:
-            table = build_visibility(scene, n_theta, n_phi)
-        self.radiation = Radiation(scene, table, n_theta, n_phi)
+        self.volume_crowns = crown_scattering is not None and scene.n_tree > 0
+        if self.volume_crowns:
+            from .crown_radiation import CrownRadiation
+            if table is not None:
+                raise ValueError("volume crowns cannot use a first-hit visibility table")
+            if not 0 <= crown_scattering <= 1:
+                raise ValueError("expected single scattering albedo in [0,1]")
+            self.albedo[self.is_tree] = crown_scattering
+            self.radiation = CrownRadiation(scene, n_theta, n_phi, self.anisotropic_sky)
+        else:
+            if table is None:
+                table = build_visibility(scene, n_theta, n_phi)
+            self.radiation = Radiation(scene, table, n_theta, n_phi)
         self.h_out = h_out
         self.parts = {}
         codes = torch.full((scene.n_elements,), -1.0, dtype=scene.dtype, device=scene.device)
@@ -140,11 +156,16 @@ class SurfaceModel:
             if kind == GROUND and evaporation:
                 wet = torch.zeros(ids.numel(), dtype=torch.bool, device=scene.device)
                 rew = torch.ones(ids.numel(), dtype=scene.dtype, device=scene.device)
+                critical = torch.full_like(rew, 0.4)
                 for code, options in evaporation.items():
                     here = classes == int(code)
                     wet |= here
                     rew[here] = float((options or {}).get("rew", 1.0))
-                solver.set_evaporation(wet, rew)
+                    threshold = float((options or {}).get("rew_critical", 0.4))
+                    if not 0 < threshold <= 1:
+                        raise ValueError("rew_critical must be in (0, 1]")
+                    critical[here] = threshold
+                solver.set_evaporation(wet, rew, rew_critical=critical)
             self.parts[kind] = (ids, solver)
         self.temperature = None
         self.fluxes = {}
@@ -152,26 +173,30 @@ class SurfaceModel:
     def _beam_pattern(self, altitude, azimuth):
         """Sunlit fraction times the cosine of incidence, per element."""
         key = (round(float(altitude), 3), round(float(azimuth), 3))
+        if self.volume_crowns:
+            key = ("volume", id(self.scene), self.sun_samples, float(altitude), float(azimuth))
         if self.direct_cache is not None and key in self.direct_cache:
             return self.direct_cache[key].to(self.scene.dtype)
-        lit, cosine = self.radiation.sunlit(altitude, azimuth, self.sun_samples)
-        pattern = lit * cosine
+        if self.volume_crowns:
+            pattern = self.radiation.beam_pattern(altitude, azimuth, self.sun_samples)
+        else:
+            lit, cosine = self.radiation.sunlit(altitude, azimuth, self.sun_samples)
+            pattern = lit * cosine
         if self.direct_cache is not None:
-            self.direct_cache[key] = pattern.to(torch.float32)
+            if self.volume_crowns and len(self.direct_cache) >= 24:
+                self.direct_cache.pop(next(iter(self.direct_cache)))
+            self.direct_cache[key] = pattern if self.volume_crowns else pattern.to(torch.float32)
         return pattern
 
-    def step(self, dt, altitude, azimuth, direct_normal, diffuse_horizontal, air_temperature, sky_longwave,
-             h_out=None, day_of_year=None, relative_humidity=None):
-        """Advance by ``dt`` seconds; returns the surface temperatures (deg C).
-        ``h_out`` overrides the convective coefficient for this step: a
-        number, or a tensor with one value per element (e.g. from a wind field).
-        ``day_of_year`` is needed with ``anisotropic_sky``."""
+    def shortwave_step(self, altitude, azimuth, direct_normal, diffuse_horizontal, day_of_year,
+                       albedo=None, beam_albedo=None):
+        """Compute radiation once, also for iterative indoor solves. Optional
+        effective albedos include sub-grid glazing. Incident minus reflected
+        then includes transmitted solar, which the caller must separate."""
         scene, rad = self.scene, self.radiation
-        if self.temperature is None:
-            self.temperature = torch.full((scene.n_elements,), float(air_temperature), dtype=scene.dtype,
-                                          device=scene.device)
         zeros = torch.zeros(scene.n_elements, dtype=scene.dtype, device=scene.device)
-        self.temperature[self.is_tree] = float(air_temperature)
+        albedo = self.albedo if albedo is None else albedo
+        sky_shortwave = zeros
         sky_radiance = None
         if altitude > 0 and (direct_normal > 0 or diffuse_horizontal > 0):
             direct = direct_normal * self._beam_pattern(altitude, azimuth)
@@ -183,22 +208,90 @@ class SurfaceModel:
                 sky_shortwave = rad.sky_irradiance(radiance=sky_radiance)
             else:
                 sky_shortwave = rad.sky_irradiance(diffuse_horizontal)
-            direct_albedo = None
+            direct_albedo = beam_albedo
             if self.albedo_angular > 0:                    # ground and roofs: the beam's incidence is the sun's altitude
                 d, mu = self.albedo_angular, max(math.sin(math.radians(altitude)), 0.05)
                 factor = (1 + 2 * d * self.albedo_reference_cosine) / (1 + 2 * d * mu)
-                direct_albedo = self.albedo.clone()
+                direct_albedo = (albedo if beam_albedo is None else beam_albedo).clone()
                 direct_albedo[:scene.n_top] = (self.albedo[:scene.n_top] * factor).clamp(max=0.95)
-            shortwave = rad.shortwave(self.albedo, direct, sky_shortwave,
+            shortwave = rad.shortwave(albedo, direct, sky_shortwave,
                                       self.exterior_albedo, open_ground, tolerance=self.shortwave_tolerance,
                                       direct_albedo=direct_albedo)
         else:
             direct, shortwave = zeros, {"absorbed": zeros, "incident": zeros, "radiosity": zeros,
                                         "exterior_radiosity": 0.0}
-        ground = scene.kind == GROUND
-        longwave = rad.longwave(self.emissivity, self.temperature, rad.sky_irradiance(sky_longwave),
-                                self.exterior_emissivity, float(self.temperature[ground].mean()), sky_longwave,
-                                tolerance=self.longwave_tolerance)
+        return direct, sky_shortwave, shortwave, sky_radiance
+
+    def diagnostic_longwave(self):
+        """Re-evaluate LW with accepted solid and leaf T, without advancing.
+        Keep this instantaneous solution separate from the step energy ledger.
+        """
+        if not self.fluxes:
+            raise RuntimeError("step must precede diagnostic_longwave")
+        sky = self.fluxes["forcing"]["sky_longwave"]
+        ground = self.scene.kind == GROUND
+        return self.radiation.longwave(
+            self.emissivity, self.temperature, self.radiation.sky_irradiance(sky),
+            self.exterior_emissivity, float(self.temperature[ground].mean()), sky,
+            tolerance=self.longwave_tolerance)
+
+    def step(self, dt, altitude, azimuth, direct_normal, diffuse_horizontal, air_temperature, sky_longwave,
+             h_out=None, day_of_year=None, relative_humidity=None, leaf_temperature=None, leaf_forcing=None):
+        """Optional leaf_temperature (°C) or leaf_forcing (leaves.solve_crowns)
+        in volume mode. Radiation uses pre-advance solid T and current leaf T.
+        Advance by ``dt`` seconds; returns the surface temperatures (deg C).
+        ``h_out`` overrides the convective coefficient for this step: a
+        number, or a tensor with one value per element (e.g. from a wind field).
+        ``day_of_year`` is needed with ``anisotropic_sky``."""
+        scene, rad = self.scene, self.radiation
+        if self.temperature is None:
+            self.temperature = torch.full((scene.n_elements,), float(air_temperature), dtype=scene.dtype,
+                                          device=scene.device)
+        if leaf_temperature is not None or leaf_forcing is not None:
+            if not self.volume_crowns or (leaf_temperature is not None and leaf_forcing is not None):
+                raise ValueError("choose one leaf boundary in volume mode")
+        if leaf_temperature is None:
+            self.temperature[self.is_tree] = float(air_temperature)
+        else:
+            leaf = torch.as_tensor(leaf_temperature, device=scene.device, dtype=scene.dtype).expand(scene.n_tree)
+            if not torch.isfinite(leaf).all():
+                raise ValueError("nonfinite leaf temperature")
+            self.temperature[self.is_tree] = leaf.repeat_interleave(2)
+        cache = None if self.volume_crowns else getattr(self, "_repeat_sw", None)
+        sw_key = (altitude, azimuth, direct_normal, diffuse_horizontal, day_of_year)
+        if cache is not None and sw_key in cache:
+            direct, shortwave, sky_radiance = cache[sw_key]
+        else:
+            # FP64 direct patterns are rounded on cache hits. Reuse only like-for-like.
+            beam_key = (round(float(altitude), 3), round(float(azimuth), 3))
+            can_store = cache is not None and altitude > 0 and (
+                scene.dtype == torch.float32 or beam_key in self.direct_cache)
+            direct, sky_sw, shortwave, sky_radiance = self.shortwave_step(*sw_key)
+            if can_store and len(cache) < getattr(self, "_repeat_limit", 24):
+                cache[sw_key] = direct, shortwave, sky_radiance
+        # Use the same ordered ground ids already computed for the conduction solver.
+        if "cuda_static" in OPT and self.temperature.is_cuda and GROUND in self.parts:
+            ground = self.parts[GROUND][0]
+        else:
+            ground = scene.kind == GROUND
+        sky_lw = rad.sky_irradiance(sky_longwave)
+        exterior_t = float(self.temperature[ground].mean())
+
+        def longwave_at(temperature):
+            return rad.longwave(self.emissivity, temperature, sky_lw, self.exterior_emissivity,
+                                exterior_t, sky_longwave, tolerance=self.longwave_tolerance)
+
+        if leaf_forcing is not None:
+            from .leaves import solve_crowns
+            self.temperature, longwave, leaf_fluxes = solve_crowns(
+                rad, self.temperature, self.emissivity, shortwave, longwave_at, dt, air_temperature, **leaf_forcing)
+        else:
+            longwave = longwave_at(self.temperature)
+        if self.volume_crowns:
+            crown = rad.column_budget(direct, shortwave, longwave, self.emissivity, self.temperature)
+            crown["leaf_temperature_C"] = self.temperature[scene.tree_start::2].clone()
+            if leaf_forcing is not None:
+                crown.update(leaf_fluxes)
         new = self.temperature.clone()
         vapour = None
         if relative_humidity is not None:              # kPa, for evaporating ground (grass)
@@ -219,6 +312,10 @@ class SurfaceModel:
                        "forcing": {"altitude": altitude, "azimuth": azimuth, "direct_normal": direct_normal,
                                    "diffuse_horizontal": diffuse_horizontal if altitude > 0 else 0.0,
                                    "sky_longwave": sky_longwave, "sky_radiance": sky_radiance}}
+        if self.volume_crowns:
+            self.fluxes["crown"] = crown
+            self.fluxes["sw_budget"] = rad.shortwave_budget(self.albedo, direct, sky_sw, shortwave)
+            self.fluxes["lw_budget"] = rad.boundary_budget(sky_lw, longwave)
         return new
 
 
@@ -242,14 +339,15 @@ LAND_COVER = {1: ("asphalt", 0.12, 0.95, ASPHALT), 2: ("concrete", 0.30, 0.94, C
               5: ("grass", 0.22, 0.97, MOIST_SOIL)}
 
 
-def land_cover(cover, table=None, evaporating=(5,), rew=1.0):
+def land_cover(cover, table=None, evaporating=(5,), rew=1.0, rew_critical=0.4):
     """Turn a land-cover raster (integer codes of ``table``, default
     LAND_COVER; other values keep the model defaults) into the keyword
     arguments of SurfaceModel for the ground: albedo, emissivity and material
     rasters ("top") and the ground constructions, and ``evaporation`` for the
     codes in ``evaporating`` (grass) with relative extractable soil water
-    ``rew`` (1: field capacity; 0: wilting point). Merge them with any other
-    settings, e.g. SurfaceModel(scene, **land_cover(cover), ...); the model's
+    ``rew`` (1: field capacity; 0: wilting point). Below ``rew_critical``, the
+    surface conductance scales with rew / rew_critical. Merge settings,
+    e.g. SurfaceModel(scene, **land_cover(cover), ...). The model's
     step then needs relative_humidity."""
     table = LAND_COVER if table is None else table
     cover = np.asarray(cover)
@@ -259,6 +357,7 @@ def land_cover(cover, table=None, evaporating=(5,), rew=1.0):
         here = cover == code
         albedo[here], emissivity[here], material[here] = a, e, code
     constructions = {"default": PAVED_GROUND, **{code: entry[3] for code, entry in table.items()}}
-    wet = {code: {"rew": rew} for code in evaporating if code in table and bool((cover == code).any())}
+    wet = {code: {"rew": rew, "rew_critical": rew_critical}
+           for code in evaporating if code in table and bool((cover == code).any())}
     return {"evaporation": wet, "albedo_rasters": {"top": albedo}, "emissivity_rasters": {"top": emissivity},
             "material_rasters": {"top": material}, "layers": {"ground": constructions}}

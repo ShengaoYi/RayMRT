@@ -22,7 +22,11 @@ dependencies = [
 [project.optional-dependencies]
 # inputs from public data (raymrt.public_data); ERA5-Land, GlobalBuildingAtlas and GEM-15 need an Earth Engine project
 public = ["overturemaps>=0.12", "geopandas>=0.14", "shapely>=2.0", "pyarrow>=14", "requests>=2.28", "earthengine-api>=0.1.380"]
-test = ["pytest>=7"]
+cpu = ["numba>=0.60"]
+test = ["pytest>=7", "numba>=0.60"]
+
+[tool.setuptools.package-data]
+raymrt = ["march.cu"]
 
 [tool.setuptools.dynamic]
 version = {attr = "raymrt.__version__"}

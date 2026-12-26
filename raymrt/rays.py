@@ -7,6 +7,7 @@ intersection with the prism of each cell is exact: no step-size parameter.
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 
@@ -82,7 +83,7 @@ def to_world(local, face):
     raise ValueError("unknown face code")
 
 
-def trace(scene, origins, directions, crowns=False):
+def trace(scene, origins, directions, crowns=False, on_segment=None):
     """Follow rays to the first solid surface.
 
     ``origins``, ``directions``: (N, 3) tensors, directions of unit length.
@@ -94,7 +95,17 @@ def trace(scene, origins, directions, crowns=False):
     are returned: the optical depth collected in crowns on the way (the ray
     keeps exp(-depth) of its radiance), the flat index of the first crown
     cell crossed (-1: none) and whether that crown was entered from below.
+    Optional on_segment(ray, column, prefix_depth, segment_depth) is called
+    in traversal order, before updating optical depth, for nonempty segments.
     """
+    if on_segment is None and os.getenv("RAYMRT_LIB"):
+        from ._native import trace_native
+        return trace_native(scene, origins, directions, crowns)
+    if (on_segment is None and origins.device.type == "cpu" and origins.dtype == directions.dtype == scene.dtype
+            and origins.dtype in (torch.float32, torch.float64)
+            and os.environ.get("RAYMRT_CPU_TRACE", "torch") == "numba"):
+        from ._cpu_trace import trace_cpu
+        return trace_cpu(scene, origins, directions, crowns)
     height, res, rows, cols = scene.height, scene.res, scene.rows, scene.cols
     device, dtype = origins.device, origins.dtype
     n = origins.shape[0]
@@ -156,6 +167,10 @@ def trace(scene, origins, directions, crowns=False):
             first = crossed & (crown_cell[a] < 0)
             crown_cell[a[first]] = current[first]
             crown_below[a[first]] = dza[first] > 0
+            if on_segment is not None:
+                ray = a[crossed]
+                column = scene.canopy_index.reshape(-1)[current[crossed]]
+                on_segment(ray, column, depth[ray], rate[crossed] * length[crossed])
             depth[a] += rate * length
 
         # the ray comes down on the top of the cell it is in

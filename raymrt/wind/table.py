@@ -30,7 +30,8 @@ from .coupling import centre_speed, coarsen, element_speed, point_speed
 from .grid import WindGrid
 from .profiles import morphology, power_law
 from .solver import balance
-from .zones import zone_field
+from .zones import zone_field, prepare_blocks
+from .._perf import OPT
 
 
 class SceneWind:
@@ -52,7 +53,8 @@ class SceneWind:
                                                self.trees - 0.5), 0.0)
         self.grid = None                                  # built with the first direction that has to be solved
         self.res = scene.res * self.factor
-        z0 = [morphology(self.height, self.res, d, canopy_top=self.trees, canopy_base=self.base)["z0"]
+        self.blocks = prepare_blocks(self.height) if "wind" in OPT else None
+        z0 = [morphology(self.height, self.res, d, blocks=self.blocks, canopy_top=self.trees, canopy_base=self.base)["z0"]
               for d in (0.0, 90.0, 180.0, 270.0)]
         self.z0 = max(float(np.mean(z0)), 0.01)
         self.cache = None if cache is None else Path(cache)
@@ -70,7 +72,7 @@ class SceneWind:
         direction = index * 360.0 / self.n
         profile = power_law(1.0, self.reference_height, z0=self.z0)
         u0, v0, w0, _ = zone_field(self.grid, profile, direction, canopy_top=self.trees, canopy_base=self.base,
-                                   z0=self.z0)
+                                   z0=self.z0, blocks=self.blocks)
         u, v, w, _ = balance(self.grid, u0, v0, w0, tol=self.tol)
         field = centre_speed(self.grid, u, v, w)
         element = element_speed(scene, self.grid, field, self.terrain, factor=self.factor)

@@ -37,16 +37,28 @@ from __future__ import annotations
 
 import time
 
+from .._perf import OPT
+
+import numpy as np
 import torch
 import torch.nn.functional as F
 
 
 class Poisson:
     """The volume-weighted operator M phi = -sum_faces c_f (phi_nb - phi)
-    on the air cells of ``grid`` (identity on solid cells). ``ratio`` = (a1/a2)²."""
+    on the air cells of ``grid`` (identity on solid cells). ``ratio`` = (a1/a2)²:
+    a number, or one value per z-face (nz + 1 values, bottom to top) for a
+    ratio that changes with height (the operator stays symmetric)."""
 
     def __init__(self, grid, ratio=1.0):
-        self.grid, self.ratio = grid, float(ratio)
+        self.grid = grid
+        if np.ndim(ratio) == 0:
+            self.ratio = float(ratio)
+        else:
+            r = np.asarray(ratio, float)
+            if r.shape != (grid.nz + 1,) or np.any(r <= 0):
+                raise ValueError("a ratio per z-face needs nz + 1 positive values")
+            self.ratio = torch.as_tensor(r, dtype=grid.dtype, device=grid.device)[:, None, None]
         ox, oy, oz = grid.open
         dz = grid.dz[:, None, None]
         res = grid.res
@@ -67,6 +79,10 @@ class Poisson:
         return gx, gy, gz
 
     def __call__(self, phi):
+        if ("stencil" in OPT and phi.device.type == "cpu" and not phi.requires_grad
+                and phi.shape == self.diag.shape and not self.diag.requires_grad):
+            from ._stencil import apply
+            return apply(self, phi)
         gx, gy, gz = self.gradient_fluxes(phi)
         lap = (gx[:, :, 1:] - gx[:, :, :-1]) + (gy[:, 1:, :] - gy[:, :-1, :]) + (gz[1:] - gz[:-1])
         return -lap + self.solid * phi

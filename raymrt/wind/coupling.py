@@ -63,7 +63,43 @@ def column_value(grid, field, rows, cols, z):
     return out
 
 
-def element_speed(scene, grid, field, terrain=None, top_offset=1.5, factor=1):
+def wall_columns(scene, grid, ground, factor, wall_mode):
+    """Shared adjacent columns for wall heat and wind. Heights are above local ground.
+
+    'outward' resolves a subpixel street hidden by a mixed solid coarse cell.
+    Only cross clear fine cells along the exterior normal. If the street
+    cannot be resolved, retain the original column and its vertical fallback.
+    """
+    if not isinstance(factor, (int, np.integer)) or factor < 1:
+        raise ValueError("factor must be a positive integer")
+    if wall_mode not in ('legacy', 'outward'):
+        raise ValueError(wall_mode)
+    dr, dc = np.asarray(FACE_NEIGHBOUR)[scene.wall_face].T
+    rn, cn = scene.wall_row + dr, scene.wall_col + dc
+    r = np.clip(rn, 0, scene.rows - 1)
+    c = np.clip(cn, 0, scene.cols - 1)
+    gr = np.minimum(r // factor, grid.ny - 1)
+    gc = np.minimum(c // factor, grid.nx - 1)
+    z = np.maximum((scene.wall_z_lo + scene.wall_z_hi) * 0.5 - ground[r, c], 1e-6)
+    if wall_mode == 'outward' and factor > 1:
+        k = np.clip(np.searchsorted(grid.z_faces_np, z, side='right') - 1, 0, grid.nz - 1)
+        open_path = (grid.solid_np[k, gr, gc] & ~scene.building_np[r, c]
+                     & scene.building_np[scene.wall_row, scene.wall_col]
+                     & (rn == r) & (cn == c))
+        for step in range(1, factor + 1):
+            rr, cc = r + step * dr, c + step * dc
+            open_path &= ((rr >= 0) & (cc >= 0) & (rr < min(scene.rows, factor * grid.ny))
+                          & (cc < min(scene.cols, factor * grid.nx)))
+            ids = np.flatnonzero(open_path)
+            open_path[ids] &= ~scene.building_np[rr[ids], cc[ids]]
+            ids = np.flatnonzero(open_path)
+            good = ids[~grid.solid_np[k[ids], rr[ids] // factor, cc[ids] // factor]]
+            gr[good], gc[good] = rr[good] // factor, cc[good] // factor
+            open_path[good] = False
+    return gr, gc, z
+
+
+def element_speed(scene, grid, field, terrain=None, top_offset=1.5, factor=1, wall_mode='legacy'):
     """Wind speed next to every element of ``scene`` (numpy, n_elements).
 
     ``scene`` and ``grid`` share the raster, the wind grid possibly coarser
@@ -82,11 +118,8 @@ def element_speed(scene, grid, field, terrain=None, top_offset=1.5, factor=1):
     out[:scene.n_top] = column_value(grid, field, *sub(r, c), z_top + top_offset)
     # walls: the air cell across the face, at the voxel's mid height
     if scene.n_wall:
-        off = np.array(FACE_NEIGHBOUR)[scene.wall_face]
-        rn = np.clip(scene.wall_row + off[:, 0], 0, scene.rows - 1)
-        cn = np.clip(scene.wall_col + off[:, 1], 0, scene.cols - 1)
-        zm = 0.5 * (scene.wall_z_lo + scene.wall_z_hi) - ground[rn, cn]
-        out[scene.n_top:scene.tree_start] = column_value(grid, field, *sub(rn, cn), np.maximum(zm, grid.z_np[0]))
+        gr, gc, zm = wall_columns(scene, grid, ground, factor, wall_mode)
+        out[scene.n_top:scene.tree_start] = column_value(grid, field, gr, gc, np.maximum(zm, grid.z_np[0]))
     # trees: at the crown top (both elements of a crown cell)
     if scene.n_tree:
         tr, tc = np.nonzero(scene.canopy_top_np > -np.inf)

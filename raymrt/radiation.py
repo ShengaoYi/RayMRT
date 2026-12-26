@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 
 import torch
+from ._perf import OPT
 
 from .device import ray_batch
 from .geometry import FACE_NORMAL
@@ -53,9 +54,22 @@ class Radiation:
         self.normal_vector = scene.normal_vector
         self._local = local
         # full-size index for fast gathering when it fits in memory (8 bytes per entry)
-        self._index = table.long() + 2 if table.numel() <= index_limit else None
+        self._compact = "index" in OPT and scene.n_elements < 2**31-2
+        self._surface = ("surface" in OPT and table.is_cuda and table.dtype == torch.int32
+                         and table.is_contiguous() and self.n_directions == 128 and 0 < table.numel() < 2**31)
+        self._delta_ids = None
+        if (self._surface and "delta_exchange" in OPT and self._crown_row is not None
+                and 0 < self._crown_row.numel() < 2**31-256):
+            self._delta_ids = self._crown_tree.int(),self._crown_behind.int()
+        self._index = None
+        if not self._surface and table.numel() <= index_limit:
+            self._index = table + 2 if self._compact else table.long() + 2
         self.sky_fraction = self._share(SKY_ID)
         self.exterior_fraction = self._share(EXTERIOR_ID)
+        self._packed_lw = self._ordered_lw = None
+        if self._surface and OPT.intersection(("lw_codes", "lw_rows")):
+            from ._lw import prepare
+            prepare(self)
 
     # ------------------------------------------------------------------
     def _rows(self):
@@ -84,11 +98,41 @@ class Radiation:
         nothing here). ``exterior``: radiosity of the ground outside."""
         extended = torch.cat([torch.as_tensor([float(exterior), 0.0], dtype=radiosity.dtype, device=radiosity.device),
                               radiosity])                       # index 0: exterior (-2), 1: sky (-1)
+        return self._gather_extended(extended)
+
+    def _gather_extended(self, extended):
+        radiosity = extended[2:]
+        if (self._surface and not extended.requires_grad and extended.dtype in (torch.float32, torch.float64)
+                and extended.device == self.table.device and extended.numel() == self.scene.n_elements + 2):
+            from ._native import surface128
+            if self._packed_lw is not None:
+                from ._lw import packed_mean
+                out = packed_mean(self._packed_lw, extended)
+            else:
+                out = surface128(self.table, extended)
+            if self._delta_ids is not None and extended.dtype == self._crown_share.dtype:
+                if self._ordered_lw is not None and torch.are_deterministic_algorithms_enabled():
+                    from ._lw import correct
+                    return correct(self._ordered_lw,self._delta_ids,self._crown_share,extended,out)
+                from ._native import crown_changes
+                delta = crown_changes(extended,*self._delta_ids,self._crown_share)
+                return out.index_add_(0,self._crown_row,delta)
+            return self._crowns(out, extended)
         if self._index is not None:
+            if "lookup" in OPT and extended.device.type == "cpu" and not extended.requires_grad:
+                from ._gather import surface_mean
+                return self._crowns(surface_mean(self._index, extended), extended)
+            if self._compact:
+                values = extended.index_select(0, self._index.flatten()).view_as(self._index)
+                return self._crowns(values.mean(dim=1), extended)
             return self._crowns(extended[self._index].mean(dim=1), extended)
         out = torch.empty_like(radiosity)
         for rows in self._rows():
-            out[rows] = extended[self.table[rows].long() + 2].mean(dim=1)
+            if self._compact:
+                idx = self.table[rows] + 2
+                out[rows] = extended.index_select(0, idx.flatten()).view_as(idx).mean(dim=1)
+            else:
+                out[rows] = extended[self.table[rows].long() + 2].mean(dim=1)
         return self._crowns(out, extended)
 
     def sky_irradiance(self, horizontal=None, radiance=None):
@@ -135,7 +179,12 @@ class Radiation:
         lit = torch.zeros(scene.n_elements, dtype=scene.dtype, device=scene.device)
         if altitude <= 0:
             return lit, cosine * 0
-        offsets = spread_offsets(samples, seed=1, dtype=scene.dtype, device=scene.device)
+        if "static" in OPT and getattr(self, "_samples", None) == samples:
+            offsets = self._offsets
+        else:
+            offsets = spread_offsets(samples, seed=1, dtype=scene.dtype, device=scene.device)
+            if "static" in OPT:
+                self._samples, self._offsets = samples, offsets
         facing = (cosine > 0).nonzero(as_tuple=True)[0]
         per_chunk = max(1, ray_batch(scene.device) // offsets.shape[0])
         for start in range(0, facing.numel(), per_chunk):
@@ -169,12 +218,21 @@ class Radiation:
         beam = 0.0 if direct_albedo is None else (direct_albedo - albedo) * direct     # extra reflection of the beam
         radiosity = albedo * first + beam
         incident, bounces = first, 0
-        for bounces in range(1, max_bounces + 1):
-            updated = first + self.gather(radiosity, exterior)
-            change = float((updated - incident).abs().max())
-            incident, radiosity = updated, albedo * updated + beam
-            if change < tolerance:
-                break
+        if type(self) is Radiation and radiosity.is_cuda and ("exchange" in OPT or "exchange_graph" in OPT) and not radiosity.requires_grad:
+            from ._exchange import solve
+            offset = beam if torch.is_tensor(beam) else first.new_zeros(())
+            incident, radiosity, bounces = solve(self, first, incident, radiosity, albedo, offset,
+                                                  exterior, tolerance, max_bounces, True)
+        else:
+            incident, bounces, change = first, 0, math.inf
+            for bounces in range(1, max_bounces + 1):
+                updated = first + self.gather(radiosity, exterior)
+                change = float((updated - incident).abs().max())
+                incident, radiosity = updated, albedo * updated + beam
+                if change < tolerance:
+                    break
+            if getattr(self, "require_convergence", False) and (not math.isfinite(change) or change >= tolerance):
+                raise RuntimeError(f"shortwave did not converge in {max_bounces} iterations (change {change:g})")
         return {"incident": incident, "absorbed": incident - radiosity, "radiosity": radiosity,
                 "bounces": bounces, "exterior_radiosity": exterior}
 
@@ -194,14 +252,28 @@ class Radiation:
         exterior = exterior_emissivity * SBC * (exterior_temperature + 273.15) ** 4
         if exterior_sky is not None:
             exterior = exterior + (1 - exterior_emissivity) * float(exterior_sky)
-        radiosity = emissivity * emitted + (1 - emissivity) * sky
+        if "exchange_inputs" in OPT:
+            source, reflect = emissivity * emitted, 1 - emissivity
+            radiosity = source + reflect * sky
+        else:
+            radiosity = emissivity * emitted + (1 - emissivity) * sky
         incident, bounces = sky, 0
-        for bounces in range(1, max_bounces + 1):
-            updated = sky + self.gather(radiosity, exterior)
-            change = float((updated - incident).abs().max())
-            incident, radiosity = updated, emissivity * emitted + (1 - emissivity) * updated
-            if change < tolerance:
-                break
+        if type(self) is Radiation and radiosity.is_cuda and ("exchange" in OPT or "exchange_graph" in OPT) and not radiosity.requires_grad:
+            from ._exchange import solve
+            if "exchange_inputs" not in OPT:
+                source, reflect = emissivity * emitted, 1 - emissivity
+            incident, radiosity, bounces = solve(self, sky, incident, radiosity, reflect,
+                                                  source, exterior, tolerance, max_bounces, False)
+        else:
+            incident, bounces, change = sky, 0, math.inf
+            for bounces in range(1, max_bounces + 1):
+                updated = sky + self.gather(radiosity, exterior)
+                change = float((updated - incident).abs().max())
+                incident, radiosity = updated, emissivity * emitted + (1 - emissivity) * updated
+                if change < tolerance:
+                    break
+            if getattr(self, "require_convergence", False) and (not math.isfinite(change) or change >= tolerance):
+                raise RuntimeError(f"longwave did not converge in {max_bounces} iterations (change {change:g})")
         return {"incident": incident, "absorbed": emissivity * (incident - emitted), "radiosity": radiosity,
                 "bounces": bounces, "exterior_radiosity": exterior}
 

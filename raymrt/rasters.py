@@ -92,10 +92,13 @@ def _onto(path, transform, crs, shape, resampling):
 
 
 def read_domain(dsm, dem=None, trees=None, tree_base=None, land_cover=None, albedo=None, bounds=None,
-                buildings=None, building_table=None):
+                buildings=None, building_table=None, wall_material=None, wall_albedo=None):
     """Domain on the DSM grid. ``bounds``: (left, bottom, right, top) in the
     DSM's CRS to cut a window. ``buildings`` (and ``building_table``):
-    per-building albedo, emissivity and materials, see raymrt/buildings.py."""
+    per-building albedo, emissivity and materials, see raymrt/buildings.py.
+    ``wall_material``, ``wall_albedo``: BMAT wall material codes and wall
+    albedos on building cells (SOLWEIG-GPU inputs), see
+    raymrt/bmat.py; resampled nearest."""
     height, transform, crs = _read(dsm, bounds)
     if crs is None or crs.is_geographic:
         raise ValueError("the DSM needs a projected CRS (metres)")
@@ -121,6 +124,9 @@ def read_domain(dsm, dem=None, trees=None, tree_base=None, land_cover=None, albe
         ids, table = read_buildings(buildings, building_table, transform, crs, shape,
                                     lambda path: onto(path, Resampling.nearest))
         domain.extra["building_ids"], domain.extra["building_table"] = ids, table
+    for name, path in (("wall_material", wall_material), ("wall_albedo", wall_albedo)):
+        if path is not None:
+            domain.extra[name] = onto(path, Resampling.nearest)
     return domain
 
 

@@ -86,3 +86,28 @@ def test_tree_wake():
     with_wake = zone_field(grid, power_law(3.0, 10.0, 0.2), 270.0, **args)[3]["along"]
     without = zone_field(grid, power_law(3.0, 10.0, 0.2), 270.0, zones=(), **args)[3]["along"]
     assert np.allclose(with_wake, without * tree_wake(grid.z_np, top, top > 0, 1.0, 1.0, 0.0))
+
+
+def test_channel_flow_splits_at_a_t_junction():
+    """Optional "channel" zone: a street along the wind ends at a long block across it;
+    in the cross street in front of that block the wind turns along the street, away from the jet."""
+    from raymrt.wind import WindGrid, power_law, zone_field
+    h = np.zeros((80, 90))
+    h[10:34, 20:40] = 10.0                       # two upstream blocks with a 12 m street between them (rows 34-45)
+    h[46:70, 20:40] = 10.0
+    h[5:75, 50:60] = 10.0                        # the long block across the wind, 10 m behind them
+    grid = WindGrid(h, 1.0)
+    prof = power_law(3.0, 10.0, 0.2)
+    base = zone_field(grid, prof, 270.0)[3]
+    ch = zone_field(grid, prof, 270.0, zones=("displacement", "vortex", "cavity", "wake", "rooftop", "canyon",
+                                             "channel"))[3]
+    canyon = base["zone"] == 6
+    same = ~canyon
+    assert np.array_equal(base["cross"][same], ch["cross"][same])        # only canyon cells change
+    assert np.array_equal(base["along"], ch["along"]) and np.array_equal(base["zone"], ch["zone"])
+    k = 2                                                                 # z = 2.5 m
+    north = ch["cross"][k, 20:30, 41:49]                                  # cross street in front of the north block
+    south = ch["cross"][k, 50:60, 41:49]
+    # wind from the west: e_perp = (-cv, cu) points north on the raster (row 0 north) ... the jet comes in at rows 34-45
+    assert np.sign(north[np.abs(north) > 1e-6]).mean() == -np.sign(south[np.abs(south) > 1e-6]).mean()
+    assert np.abs(north).max() > 0.3 * float(prof(np.array([2.5]))[0])

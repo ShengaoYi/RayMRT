@@ -14,11 +14,14 @@ the tree element that takes the rest (``crown``). A ray then counts
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import torch
 
+from ._perf import OPT
 from .device import ray_batch
-from .geometry import GROUND, ROOF, WALL
+from .geometry import Scene, GROUND, ROOF, WALL
 from .rays import EXTERIOR, SIDE, TOP, cosine_hemisphere, spread_offsets, to_world, trace
 
 SKY_ID, EXTERIOR_ID = -1, -2
@@ -54,12 +57,23 @@ def as_visibility(table):
     return table, None, None
 
 
-def targets_along(scene, origins, directions, crowns=False):
+def targets_along(scene, origins, directions, crowns=False, on_segment=None, *, grid=False):
     """Element ids at the end of rays: ``origins`` and ``directions`` (N, 3).
     SKY_ID, EXTERIOR_ID or an element id per ray. With ``crowns``: also the
     tree element crossed first (-1: none) and the share of the ray that
     passes the crowns."""
-    kind, cell, hit_face, z, depth, crown_cell, crown_below = trace(scene, origins, directions, crowns=True)
+    if grid and on_segment is not None:
+        raise ValueError("segment callbacks require explicit rays")
+    if ("hit_ids" in OPT and on_segment is None and scene.voxel == 1.0 and os.getenv("RAYMRT_LIB")
+            and type(scene) is Scene):
+        from ._native import trace_native
+        return trace_native(scene, origins, directions, crowns, grid=grid, targets=True)
+    if grid:
+        from ._native import trace_native
+        hits = trace_native(scene, origins, directions, crowns=True, grid=True)
+    else:
+        hits = trace(scene, origins, directions, crowns=True, on_segment=on_segment)
+    kind, cell, hit_face, z, depth, crown_cell, crown_below = hits
     target = torch.full_like(kind, SKY_ID)
     target[kind == EXTERIOR] = EXTERIOR_ID
     top = kind == TOP
@@ -111,6 +125,10 @@ def build_visibility(scene, n_theta=8, n_phi=32, elements=None, spread=True, max
     through = torch.full((ids.numel(), d), 255, dtype=torch.uint8, device=scene.device) if trees else None
     per_chunk = max(1, (max_rays or ray_batch(scene.device)) // d)
 
+    if "bounded" in OPT and ids.is_cuda:
+        limit = 1048576 if "ray_blocks" in OPT and "hit_ids" in OPT and scene.voxel == 1.0 else 262144
+        per_chunk = min(per_chunk, max(1, limit // d))
+
     def fill(part, origins, directions):
         if trees:
             a, b, c = pack(targets_along(scene, origins, directions, crowns=True))
@@ -123,12 +141,13 @@ def build_visibility(scene, n_theta=8, n_phi=32, elements=None, spread=True, max
     groups = [(face, ((scene.normal[ids] == face) & ~slanted).nonzero(as_tuple=True)[0]) for face in range(5)]
     groups.append((None, slanted.nonzero(as_tuple=True)[0]))      # walls with their own normal
     for face, rows in groups:
+        world = to_world(local, face) if face is not None and rows.numel() and "ray_blocks" in OPT else None
         for start in range(0, rows.numel(), per_chunk):
             part = rows[start:start + per_chunk]
             origins = scene.origins(ids[part], offsets=offsets)
             if origins.dim() == 2:
                 origins = origins[:, None, :].expand(-1, d, 3)
-            directions = (to_world(local, face)[None].expand(part.numel(), d, 3) if face is not None
+            directions = ((world if world is not None else to_world(local, face))[None].expand(part.numel(), d, 3) if face is not None
                           else scene.frames(ids[part], local))
             fill(part, origins.reshape(-1, 3), directions.reshape(-1, 3))
     return Visibility(table, crown, through) if trees else table

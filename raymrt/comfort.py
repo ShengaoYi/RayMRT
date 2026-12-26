@@ -29,6 +29,7 @@ from __future__ import annotations
 import numpy as np
 
 from ._utci_polynomial import polynomial
+from ._perf import OPT
 
 SBC = 5.67e-8
 STANDARD_PRESSURE = 101325.0
@@ -180,12 +181,21 @@ def pet(ta, tmrt, wind, rh, activity=80.0, clo=0.9, age=35.0, sex="male", weight
         if index.size == 0:
             break
         xi = x[:, index]
-        f = balance(xi, index)
-        jac = np.empty((index.size, 3, 3))
-        for k in range(3):
-            step = xi.copy()
-            step[k] += 1e-4
-            jac[:, :, k] = ((balance(step, index) - f) / 1e-4).T
+        if "pet_batch" in OPT and np.isscalar(pressure):
+            # Same base state and three forward differences, one broadcast evaluation.
+            trial = np.broadcast_to(xi[:, None, :], (3, 4, index.size)).copy()
+            for k in range(3):
+                trial[k, k+1] += 1e-4
+            values = balance(trial, index)
+            f = values[:, 0]
+            jac = ((values[:, 1:] - f[:, None]) / 1e-4).transpose(2, 0, 1)
+        else:
+            f = balance(xi, index)
+            jac = np.empty((index.size, 3, 3))
+            for k in range(3):
+                step = xi.copy()
+                step[k] += 1e-4
+                jac[:, :, k] = ((balance(step, index) - f) / 1e-4).T
         try:
             delta = np.linalg.solve(jac, -f.T[:, :, None])[:, :, 0].T
         except np.linalg.LinAlgError:
@@ -255,7 +265,14 @@ def set_star(ta, tmrt, wind, rh, met=1.2, clo=0.5, pressure=STANDARD_PRESSURE, p
     q_res = 0.0023 * m * (44.0 - vapour)
     c_res = 0.0014 * m * (34.0 - ta)
     w = np.zeros(ta.shape)
-    for _ in range(minutes - 1):
+    compiled = ("set_loop" in OPT and minutes > 1 and np.isscalar(pressure)
+                and np.isscalar(body_surface_area))
+    if compiled:
+        from ._set import minutes_loop
+        q_sensible, w = minutes_loop(minutes, t_skin, t_core, alfa, m_bl, e_skin, m, h_r, r_a, t_op,
+                                     ta, tr, h_cc, vapour, w_max, q_res, c_res, body_surface_area,
+                                     shape_factor, f_a_cl, r_clo, lr, i_cl, rm)
+    for _ in range(0 if compiled else minutes - 1):
         t_cl = (r_a * t_skin + r_clo * t_op) / (r_a + r_clo)
         for _ in range(150):
             h_r = 4.0 * 0.95 * 5.6697e-8 * ((t_cl + tr) / 2.0 + 273.15) ** 3.0 * shape_factor
