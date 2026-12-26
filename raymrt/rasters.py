@@ -82,7 +82,12 @@ def _onto(path, transform, crs, shape, resampling):
             row = (transform.f - raster.transform.f) / transform.e
             if abs(col - round(col)) < 1e-6 and abs(row - round(row)) < 1e-6:       # same grid: a plain window
                 window = rasterio.windows.Window(round(col), round(row), shape[1], shape[0])
-                data = raster.read(1, window=window, masked=True, boundless=True).astype(float)
+                # Avoid GDAL virtual rasters for in-bounds reads, especially on Macs
+                # with separate GDAL builds bundled by rasterio and vector readers.
+                outside = (window.col_off < 0 or window.row_off < 0 or
+                           window.col_off + window.width > raster.width or
+                           window.row_off + window.height > raster.height)
+                data = raster.read(1, window=window, masked=True, boundless=outside).astype(float)
                 return data.filled(np.nan)
         out = np.full(shape, np.nan)
         source = raster.read(1, masked=True).astype(float).filled(np.nan)

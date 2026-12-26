@@ -236,7 +236,7 @@ def overture(kind, site, res=1.0, cache=None, log=print):
     path = None if cache is None else Path(cache) / f"overture_{kind}_{'_'.join(f'{v:.5f}' for v in bbox)}.parquet"
     if path is not None and path.exists():
         return gpd.read_parquet(path)
-    reader = core.record_batch_reader(kind, bbox=bbox)
+    reader = core.record_batch_reader(kind, bbox=bbox, stac=True)
     table = reader.read_all() if reader is not None else None
     if table is None or table.num_rows == 0:
         frame = gpd.GeoDataFrame({"geometry": []}, geometry="geometry", crs="EPSG:4326")
@@ -364,13 +364,14 @@ def overlap_heights(targets, sources, min_share=0.3):
 
 
 def static_rasters(site, out_dir, res=1.0, building_height_default=None, min_tree_height=2.0,
-                   buildings="overture", terrain_source="auto", ee_project=None, log=print):
+                   buildings="overture", terrain_source="auto", ee_project=None, log=print, canopy_source=None):
     """DSM, DEM, Trees, LandCover and Inside GeoTIFFs of ``site`` in ``out_dir`` from public data (module
     docstring). Downloads are kept in out_dir/_downloads. Returns the paths.
 
     ``buildings``: "overture" (footprints and heights from Overture Maps), "gba" (footprints and heights from
     GlobalBuildingAtlas) or "overture+gba" (Overture footprints; a building without an Overture height or
     floor count takes the height of the GBA building it overlaps most). ``terrain_source``: see ``terrain``.
+    Optional canopy_source(site, grid, res, cache) supplies a grid of canopy heights in metres.
     GBA and GEM-15 are read from Google Earth Engine (``ee_project``); the defaults need no account."""
     if buildings not in BUILDING_SOURCES:
         raise ValueError(f"buildings must be one of {BUILDING_SOURCES}")
@@ -424,7 +425,7 @@ def static_rasters(site, out_dir, res=1.0, building_height_default=None, min_tre
     height_sources = {k: int(v) for k, v in height_from.value_counts().items()}
     log(f"buildings ({building_set}): {len(buildings)}; heights from {height_sources} (fill {fill:.1f} m)")
 
-    canopy = np.nan_to_num(meta_canopy(site, grid, res, cache), nan=0.0)
+    canopy = np.nan_to_num((canopy_source or meta_canopy)(site, grid, res, cache), nan=0.0)
     canopy = np.where((canopy >= min_tree_height) & (building == 0), canopy, 0.0)
 
     cover = worldcover(site, grid, res)

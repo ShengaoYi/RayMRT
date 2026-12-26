@@ -1,4 +1,4 @@
-"""Offline checks for the standalone boundary example."""
+"""Offline checks for the installed boundary command."""
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -7,18 +7,14 @@ import pytest
 import rasterio
 from rasterio.transform import from_origin
 
-pytest.importorskip("geopandas")
-import importlib.util
-spec = importlib.util.spec_from_file_location("run_boundary", Path(__file__).parents[1] / "examples" / "run_boundary.py")
-cli = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(cli)
+from raymrt import cli
 from raymrt import public_data as data
 
-BOUNDARY = Path(__file__).parents[1] / "examples" / "phoenix.geojson"
+BOUNDARY = Path(__file__).parents[1] / "raymrt" / "phoenix.geojson"
 
 
 def test_grid_and_options(tmp_path):
-    opts = [str(BOUNDARY), "--date", "2020-08-18", "--out", str(tmp_path / "new")]
+    opts = ["run", str(BOUNDARY), "--date", "2020-08-18", "--out", str(tmp_path / "new")]
     cli.main(opts + ["--dry-run"])
     assert not (tmp_path / "new").exists()
     for bad in (["--buildings", "gba"], ["--weather", "era5-land"], ["--numba", "--device", "cuda"]):
@@ -28,7 +24,7 @@ def test_grid_and_options(tmp_path):
 
 def test_hourly_weather(tmp_path, monkeypatch):
     import requests
-    args = cli.arguments([str(BOUNDARY), "--date", "2020-08-18"])
+    args = cli.arguments(["run", str(BOUNDARY), "--date", "2020-08-18"])
     sample = dict(time=[0, 3600, 7200], temperature_2m=[10, 12, 14], relative_humidity_2m=[60]*3,
                   wind_speed_10m=[1, 3, 5], wind_direction_10m=[90]*3, shortwave_radiation=[0, 30, 90])
     reply = SimpleNamespace(raise_for_status=lambda: None, json=lambda: dict(timezone="UTC", hourly=sample))
@@ -59,7 +55,7 @@ def test_boundary_mask_and_canopy(tmp_path, monkeypatch, source):
                        transform=from_origin(x, top, 1, 1), width=shape[1], height=shape[0]) as ds:
         ds.write(np.full(shape, 8., dtype="float32"), 1)
         ds.set_band_description(1, "noon")
-    args = cli.arguments([str(BOUNDARY), "--date", "2020-08-18", "--canopy",
+    args = cli.arguments(["run", str(BOUNDARY), "--date", "2020-08-18", "--canopy",
                           "none" if source == "none" else str(src)])
     files = cli.inputs(args, site, tmp_path)
     assert data.meta_canopy is original
@@ -70,3 +66,25 @@ def test_boundary_mask_and_canopy(tmp_path, monkeypatch, source):
         assert result.descriptions == ("noon",)
         assert result.height < shape[0] and result.width < shape[1]
         assert np.isnan(result.read(1)).any() and np.nanmean(result.read(1)) == 8
+
+
+def test_demo_and_version(capsys):
+    from raymrt import __version__
+    args = cli.arguments(["demo", "--dry-run"])
+    assert args.boundary.is_file() and args.numba and args.threads == 2
+    cli.main(["demo", "--dry-run"])
+    output = capsys.readouterr().out
+    assert "EPSG:32612" in output and "America/Phoenix" in output
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["--version"])
+    assert stop.value.code == 0 and __version__ in capsys.readouterr().out
+
+
+def test_automatic_timezone(tmp_path):
+    assert cli.local_zone(SimpleNamespace(centre=(22.55, 114.06))) == "Asia/Shanghai"
+    assert cli.local_zone(SimpleNamespace(centre=(48.85, 2.35))) == "Europe/Paris"
+    assert cli.local_zone(None, "UTC") == "UTC"
+    met = tmp_path / "met.csv"
+    met.touch()
+    for args in [["--weather", str(met)], ["--weather", "era5-land", "--ee-project", "example"]]:
+        cli.main(["run", str(BOUNDARY), "--date", "2020-08-18", "--dry-run", *args])

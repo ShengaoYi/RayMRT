@@ -15,4 +15,7 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install -e ".[public,test]"
       - name: tests
-        run: pytest -q
+        run: |
+          raymrt --version
+          raymrt demo --dry-run
+          pytest -q

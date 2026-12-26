@@ -1,12 +1,12 @@
 cff-version: 1.2.0
 message: "Please cite this software version and the RayMRT preprint listed below."
 type: software
-title: "RayMRT v1.1.0: GPU ray tracing of urban radiation, surface energy balance and mean radiant temperature"
+title: "RayMRT v1.1.1: GPU ray tracing of urban radiation, surface energy balance and mean radiant temperature"
 authors:
   - family-names: Yi
     given-names: Shengao
-version: "1.1.0"
-doi: "10.5281/zenodo.25669150"
+version: "1.1.1"
+doi: "10.5281/zenodo.25669535"
 date-released: 2026-12-26
 repository-code: "https://github.com/ShengaoYi/RayMRT"
 license: GPL-3.0-or-later
